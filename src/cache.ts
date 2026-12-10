@@ -1,0 +1,180 @@
+/** Bounded byte-budget LRU cache backed by Map insertion order. */
+export class ByteLruCache<V> {
+  private readonly map = new Map<string, { value: V; bytes: number }>();
+  private totalBytes = 0;
+
+  constructor(private readonly maxBytes: number) {}
+
+  get byteSize(): number {
+    return this.totalBytes;
+  }
+
+  get size(): number {
+    return this.map.size;
+  }
+
+  get(key: string): V | undefined {
+    const entry = this.map.get(key);
+    if (!entry) return undefined;
+    this.map.delete(key);
+    this.map.set(key, entry);
+    return entry.value;
+  }
+
+  set(key: string, value: V, bytes: number): void {
+    if (this.maxBytes <= 0) return;
+    const cost = Math.max(1, bytes);
+    const existing = this.map.get(key);
+    if (existing) {
+      this.map.delete(key);
+      this.totalBytes -= existing.bytes;
+    }
+    if (cost > this.maxBytes) return;
+    this.map.set(key, { value, bytes: cost });
+    this.totalBytes += cost;
+    for (const [oldestKey, oldest] of this.map) {
+      if (this.totalBytes <= this.maxBytes) break;
+      this.map.delete(oldestKey);
+      this.totalBytes -= oldest.bytes;
+    }
+  }
+
+  clear(): void {
+    this.map.clear();
+    this.totalBytes = 0;
+  }
+}
+
+interface InFlight<V> {
+  readonly promise: Promise<V>;
+  readonly controller: AbortController;
+  waiters: number;
+}
+
+function createAbortError(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason;
+  if (reason instanceof Error) return reason;
+  if (typeof DOMException !== "undefined") {
+    return new DOMException("The operation was aborted", "AbortError");
+  }
+  const err = new Error("The operation was aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+/**
+ * Singleflight cache that shares in-flight promises across concurrent callers while
+ * keeping each caller's `AbortSignal` isolated: aborting one caller rejects only that
+ * caller immediately and aborts the underlying loader only if zero waiters remain.
+ */
+export class SharedPromiseCache<V> {
+  private readonly lru: ByteLruCache<V>;
+  private readonly inFlight = new Map<string, InFlight<V>>();
+
+  constructor(maxBytes: number) {
+    this.lru = new ByteLruCache<V>(maxBytes);
+  }
+
+  get byteSize(): number {
+    return this.lru.byteSize;
+  }
+
+  peek(key: string): V | undefined {
+    return this.lru.get(key);
+  }
+
+  set(key: string, value: V, bytes: number): void {
+    this.lru.set(key, value, bytes);
+  }
+
+  clear(): void {
+    this.lru.clear();
+    for (const entry of this.inFlight.values()) {
+      entry.controller.abort();
+    }
+    this.inFlight.clear();
+  }
+
+  async getOrLoad(
+    key: string,
+    loader: (internalSignal: AbortSignal) => Promise<{ readonly value: V; readonly bytes: number }>,
+    callerSignal?: AbortSignal,
+  ): Promise<{ readonly value: V; readonly fromCache: boolean }> {
+    if (callerSignal?.aborted) {
+      throw createAbortError(callerSignal);
+    }
+
+    const cached = this.lru.get(key);
+    if (cached !== undefined) {
+      return { value: cached, fromCache: true };
+    }
+
+    let flight = this.inFlight.get(key);
+    if (!flight) {
+      const controller = new AbortController();
+      const promise = loader(controller.signal)
+        .then(({ value, bytes }) => {
+          this.lru.set(key, value, bytes);
+          return value;
+        })
+        .finally(() => {
+          if (this.inFlight.get(key)?.promise === promise) {
+            this.inFlight.delete(key);
+          }
+        });
+      // Prevent unhandled rejection if all waiters abort before settlement.
+      promise.catch(() => undefined);
+      flight = { promise, controller, waiters: 0 };
+      this.inFlight.set(key, flight);
+    }
+
+    flight.waiters += 1;
+    const activeFlight = flight;
+
+    const releaseWaiter = (): void => {
+      activeFlight.waiters -= 1;
+      if (activeFlight.waiters <= 0) {
+        activeFlight.controller.abort();
+      }
+    };
+
+    if (!callerSignal) {
+      try {
+        const value = await activeFlight.promise;
+        return { value, fromCache: false };
+      } finally {
+        activeFlight.waiters -= 1;
+      }
+    }
+
+    return new Promise<{ readonly value: V; readonly fromCache: boolean }>((resolve, reject) => {
+      let settled = false;
+
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        releaseWaiter();
+        reject(createAbortError(callerSignal));
+      };
+
+      callerSignal.addEventListener("abort", onAbort, { once: true });
+
+      activeFlight.promise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          callerSignal.removeEventListener("abort", onAbort);
+          activeFlight.waiters -= 1;
+          resolve({ value, fromCache: false });
+        },
+        (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          callerSignal.removeEventListener("abort", onAbort);
+          activeFlight.waiters -= 1;
+          reject(err);
+        },
+      );
+    });
+  }
+}
