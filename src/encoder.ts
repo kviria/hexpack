@@ -133,10 +133,19 @@ export async function encodePack(
   // Optional Metadata section (compressed with internalCompression).
   let metadataBytes: Uint8Array = new Uint8Array(0);
   if (options?.metadata !== undefined) {
-    const rawMeta =
-      options.metadata instanceof Uint8Array
-        ? options.metadata
-        : TEXT_ENCODER.encode(JSON.stringify(options.metadata));
+    let rawMeta: Uint8Array;
+    if (options.metadata instanceof Uint8Array) {
+      rawMeta = options.metadata;
+    } else {
+      const json = JSON.stringify(options.metadata);
+      if (typeof json !== "string") {
+        throw new HexPackError(
+          "INVALID_ARGUMENT",
+          "Metadata must be JSON-serializable or a Uint8Array",
+        );
+      }
+      rawMeta = TEXT_ENCODER.encode(json);
+    }
     metadataBytes = await compressBytes(rawMeta, internalCompression, codecs);
   }
   const metadataOffset = metadataBytes.byteLength > 0 ? HEADER_BYTES : 0;

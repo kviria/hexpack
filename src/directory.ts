@@ -77,6 +77,12 @@ export function decodeDirectory(
 ): DirectoryEntry[] {
   const r = new ByteReader(bytes);
   const count = r.varint();
+  // Every directory entry requires at least 4 bytes (keyDelta, runLength, length, offset).
+  if (count > Math.floor(r.remaining / 4)) {
+    throw new InvalidPackError(
+      `Directory entry count (${count}) exceeds remaining buffer capacity (${r.remaining} bytes)`,
+    );
+  }
 
   const keys = new Array<bigint>(count);
   for (let i = 0; i < count; i += 1) {
@@ -292,6 +298,13 @@ export function decodeWholeBody(
     return out;
   }
 
+  // Every Mode 0 entry requires at least 2 bytes (keyDelta + length or payloadIndex).
+  if (count > Math.floor(r.remaining / 2)) {
+    throw new InvalidPackError(
+      `Mode 0 entry count (${count}) exceeds remaining buffer capacity (${r.remaining} bytes)`,
+    );
+  }
+
   const keys = new Array<bigint>(count);
   for (let i = 0; i < count; i += 1) {
     const delta = r.varintBigInt();
@@ -326,6 +339,11 @@ export function decodeWholeBody(
     if (uniqueCount !== header.uniquePayloadCount) {
       throw new InvalidPackError(
         `Mode 0 uniqueCount (${uniqueCount}) does not match header (${header.uniquePayloadCount})`,
+      );
+    }
+    if (uniqueCount > r.remaining) {
+      throw new InvalidPackError(
+        `Mode 0 uniqueCount (${uniqueCount}) exceeds remaining buffer capacity (${r.remaining} bytes)`,
       );
     }
     const uniqueLengths = new Array<number>(uniqueCount);

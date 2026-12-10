@@ -133,6 +133,20 @@ export function decodeHeader(bytes: Uint8Array): HexPackHeader {
 
   const r = new ByteReader(bytes.subarray(0, HEADER_BYTES));
   r.slice(4); // magic
+
+  // Verify header CRC32 before checking field semantics so bit corruption always raises InvalidPackError.
+  const storedHeaderCrc = new DataView(
+    bytes.buffer,
+    bytes.byteOffset + HEADER_BYTES - 4,
+    4,
+  ).getUint32(0, true);
+  const computedCrc = crc32(bytes, 0, HEADER_BYTES - 4);
+  if (computedCrc !== storedHeaderCrc) {
+    throw new InvalidPackError(
+      `Header CRC32 mismatch (expected 0x${storedHeaderCrc.toString(16)}, got 0x${computedCrc.toString(16)})`,
+    );
+  }
+
   const version = r.u8();
   if (version !== ARCHIVE_VERSION) {
     throw new InvalidPackError(`Unsupported HPK version: ${version} (expected ${ARCHIVE_VERSION})`);
@@ -174,13 +188,6 @@ export function decodeHeader(bytes: Uint8Array): HexPackHeader {
   const rootDirCrc32 = r.u32le();
   const metadataCrc32 = r.u32le();
   const headerCrc32 = r.u32le();
-
-  const computedCrc = crc32(bytes, 0, HEADER_BYTES - 4);
-  if (computedCrc !== headerCrc32) {
-    throw new InvalidPackError(
-      `Header CRC32 mismatch (expected 0x${headerCrc32.toString(16)}, got 0x${computedCrc.toString(16)})`,
-    );
-  }
 
   if (totalArchiveBytes < HEADER_BYTES) {
     throw new InvalidPackError(`Invalid totalArchiveBytes: ${totalArchiveBytes}`);

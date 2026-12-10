@@ -202,6 +202,14 @@ export function fetchSource(url: string | URL, options?: FetchSourceOptions): By
           );
         }
         const bytes = new Uint8Array(await response.arrayBuffer());
+        if (contentRange) {
+          const expectedRangeLen = contentRange.end - contentRange.start + 1;
+          if (bytes.byteLength !== expectedRangeLen) {
+            throw new InvalidPackError(
+              `HTTP 206 body length (${bytes.byteLength}) did not match Content-Range length (${expectedRangeLen})`,
+            );
+          }
+        }
         return {
           bytes,
           totalLength: contentRange?.total,

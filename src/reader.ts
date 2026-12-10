@@ -1,4 +1,4 @@
-import { SharedPromiseCache } from "./cache.js";
+import { SharedPromiseCache, type ByteLruCache } from "./cache.js";
 import { decompressBytes } from "./compression.js";
 import { crc32 } from "./crc32.js";
 import { decodeDirectory, decodeWholeBody, lookupDirectory } from "./directory.js";
@@ -38,6 +38,7 @@ interface OpenedArchive {
   readonly header: HexPackHeader;
   readonly rootDir: readonly DirectoryEntry[] | null;
   readonly wholeMap: ReadonlyMap<bigint, Uint8Array> | null;
+  readonly etag: string | undefined;
 }
 
 interface CallMeter {
@@ -82,9 +83,10 @@ function finalizeStats(
 /**
  * HTTP Range and random-access reader for `HPK1` v1 binary archives.
  *
- * Features singleflight in-flight deduplication (`SharedPromiseCache`), bounded LRU caching
- * for parsed directories, `200 OK` full-archive fallback, `ETag` consistency verification,
- * multi-span range coalescing, and streaming decompression-bomb limits.
+ * Supports singleflight in-flight deduplication (`SharedPromiseCache`), optional external
+ * pure-data `HexPackCache` for request-isolated edge runtimes, `200 OK` full-archive fallback,
+ * `ETag` / `412` / `416` consistency verification, multi-span range coalescing, and streaming
+ * decompression-bomb protection.
  */
 export class HexPackReader {
   private readonly source: ByteSource;
@@ -94,6 +96,7 @@ export class HexPackReader {
   private readonly conditionalRequests: boolean;
   private readonly defaultRangePlan: RangePlanOptions | undefined;
   private readonly codecs: CompressionCodecRegistry | undefined;
+  private readonly cachePrefix: string;
 
   private readonly openCache: SharedPromiseCache<OpenedArchive>;
   private readonly leafCache: SharedPromiseCache<readonly DirectoryEntry[]>;
@@ -101,8 +104,8 @@ export class HexPackReader {
   private etag: string | undefined;
   private fullArchiveBytes: Uint8Array | null = null;
   private initialPrefetch: Uint8Array | null = null;
-  private metadataLoaded = false;
-  private cachedMetadata: unknown = null;
+  private rawMetadataLoaded = false;
+  private cachedRawMetadata: Uint8Array | null = null;
 
   constructor(source: ByteSource, options?: HexPackReaderOptions) {
     this.source = source;
@@ -112,6 +115,7 @@ export class HexPackReader {
     this.conditionalRequests = options?.conditionalRequests ?? false;
     this.defaultRangePlan = options?.rangePlan;
     this.codecs = options?.codecs;
+    this.cachePrefix = `${options?.cacheKey ?? "default"}\0`;
 
     if (!Number.isSafeInteger(this.prefetchBytes) || this.prefetchBytes < HEADER_BYTES) {
       throw new HexPackError(
@@ -126,10 +130,29 @@ export class HexPackReader {
       );
     }
 
-    const cacheMaxBytes = options?.cacheMaxBytes ?? DEFAULT_CACHE_MAX_BYTES;
-    // Open state (header + rootDir / wholeMap) always remains pinned once opened.
-    this.openCache = new SharedPromiseCache<OpenedArchive>(Number.MAX_SAFE_INTEGER);
-    this.leafCache = new SharedPromiseCache<readonly DirectoryEntry[]>(cacheMaxBytes);
+    const deduplicateInFlight = options?.deduplicateInFlight ?? true;
+    const externalStore = options?.cache?.store;
+
+    if (externalStore) {
+      this.openCache = new SharedPromiseCache<OpenedArchive>(
+        externalStore as unknown as ByteLruCache<OpenedArchive>,
+        deduplicateInFlight,
+      );
+      this.leafCache = new SharedPromiseCache<readonly DirectoryEntry[]>(
+        externalStore as unknown as ByteLruCache<readonly DirectoryEntry[]>,
+        deduplicateInFlight,
+      );
+    } else {
+      const cacheMaxBytes = options?.cacheMaxBytes ?? DEFAULT_CACHE_MAX_BYTES;
+      this.openCache = new SharedPromiseCache<OpenedArchive>(
+        Number.MAX_SAFE_INTEGER,
+        deduplicateInFlight,
+      );
+      this.leafCache = new SharedPromiseCache<readonly DirectoryEntry[]>(
+        cacheMaxBytes,
+        deduplicateInFlight,
+      );
+    }
   }
 
   static fromSource(source: ByteSource, options?: HexPackReaderOptions): HexPackReader {
@@ -140,13 +163,17 @@ export class HexPackReader {
     url: string | URL,
     options?: HexPackReaderOptions & FetchSourceOptions,
   ): HexPackReader {
+    const urlStr = typeof url === "string" ? url : url.toString();
     const fetchOpts: FetchSourceOptions = {
       fetch: options?.fetch,
       headers: options?.headers,
       credentials: options?.credentials,
       conditionalRequests: options?.conditionalRequests,
     };
-    return new HexPackReader(fetchSource(url, fetchOpts), options);
+    return new HexPackReader(fetchSource(urlStr, fetchOpts), {
+      ...options,
+      cacheKey: options?.cacheKey ?? urlStr,
+    });
   }
 
   static fromBytes(
@@ -163,39 +190,56 @@ export class HexPackReader {
     return new HexPackReader(blobSource(blob, { etag: options?.etag }), options);
   }
 
-  /** Clear cached directories and prefetched slices (useful after a `StalePackError` to reload). */
+  /** Clear cached state for this archive (useful after a `StalePackError` to reload). */
   reset(): void {
-    this.openCache.clear();
-    this.leafCache.clear();
+    this.openCache.deletePrefix(this.cachePrefix);
+    this.leafCache.deletePrefix(this.cachePrefix);
     this.etag = undefined;
     this.fullArchiveBytes = null;
     this.initialPrefetch = null;
-    this.metadataLoaded = false;
-    this.cachedMetadata = null;
+    this.rawMetadataLoaded = false;
+    this.cachedRawMetadata = null;
   }
 
   get currentEtag(): string | undefined {
     return this.etag;
   }
 
-  private verifyEtag(responseEtag: string | undefined): void {
-    if (this.etag === undefined) {
-      if (responseEtag !== undefined) {
-        this.etag = responseEtag;
-      }
-      return;
+  private openCacheKey(): string {
+    return `${this.cachePrefix}open`;
+  }
+
+  private leafCacheKey(offset: number, length: number): string {
+    return `${this.cachePrefix}leaf:${offset}:${length}`;
+  }
+
+  private isLocallyCovered(offset: number, length: number): boolean {
+    return (
+      this.fullArchiveBytes !== null ||
+      (this.initialPrefetch !== null && offset + length <= this.initialPrefetch.byteLength)
+    );
+  }
+
+  private checkEtagPair(expectedEtag: string | undefined, responseEtag: string | undefined): string | undefined {
+    if (expectedEtag === undefined) {
+      return responseEtag;
     }
     if (
       this.etagValidation === "strict" &&
       responseEtag !== undefined &&
-      responseEtag !== this.etag
+      responseEtag !== expectedEtag
     ) {
       throw new StalePackError(
-        `Archive ETag changed mid-read (expected ${this.etag}, got ${responseEtag})`,
-        this.etag,
+        `Archive ETag changed mid-read (expected ${expectedEtag}, got ${responseEtag})`,
+        expectedEtag,
         responseEtag,
       );
     }
+    return expectedEtag;
+  }
+
+  private verifyEtag(responseEtag: string | undefined): void {
+    this.etag = this.checkEtagPair(this.etag, responseEtag);
   }
 
   private async fetchRawSpan(
@@ -252,7 +296,6 @@ export class HexPackReader {
     meter.bytesFetched += res.bytes.byteLength;
 
     if (res.fullArchive) {
-      this.fullArchiveBytes = res.bytes;
       if (expectedArchiveSize !== null && res.bytes.byteLength !== expectedArchiveSize) {
         throw new InvalidPackError(
           `Archive total size (${res.bytes.byteLength}) does not match header totalArchiveBytes (${expectedArchiveSize})`,
@@ -263,6 +306,7 @@ export class HexPackReader {
           `Short read for [${offset}, ${offset + length}): archive is only ${res.bytes.byteLength} bytes`,
         );
       }
+      this.fullArchiveBytes = res.bytes;
       return { bytes: res.bytes.subarray(offset, offset + length), fromCache: false };
     }
 
@@ -292,8 +336,12 @@ export class HexPackReader {
     meter: CallMeter,
     signal?: AbortSignal,
   ): Promise<OpenedArchive> {
-    const existing = this.openCache.peek("open");
+    const cacheKey = this.openCacheKey();
+    const existing = this.openCache.peek(cacheKey);
     if (existing !== undefined) {
+      if (this.etag === undefined && existing.etag !== undefined) {
+        this.etag = existing.etag;
+      }
       meter.cacheHits += 1;
       return existing;
     }
@@ -302,23 +350,22 @@ export class HexPackReader {
     let bootBytesFetched = 0;
 
     const { value, fromCache } = await this.openCache.getOrLoad(
-      "open",
+      cacheKey,
       async (internalSignal) => {
-        const bootMeter: CallMeter = {
-          httpRequests: 0,
-          bytesFetched: 0,
-          usefulBytes: 0,
-          cacheHits: 0,
-          spansRequested: 0,
-        };
+        // Keep all boot state strictly local so any transient failure leaves `this.*` unpoisoned.
+        let localRequests = 0;
+        let localBytesFetched = 0;
+        let localEtag: string | undefined;
+        let localFull: Uint8Array | null = null;
+        let localPrefetch: Uint8Array | null = null;
 
         // GET #1: prefix read [0, prefetchBytes).
         const first = await this.source.read(0, this.prefetchBytes, {
           signal: internalSignal,
         });
-        this.verifyEtag(first.etag);
-        bootMeter.httpRequests += 1;
-        bootMeter.bytesFetched += first.bytes.byteLength;
+        localEtag = this.checkEtagPair(localEtag, first.etag);
+        localRequests += 1;
+        localBytesFetched += first.bytes.byteLength;
 
         if (first.bytes.byteLength < HEADER_BYTES) {
           throw new InvalidPackError(
@@ -343,24 +390,68 @@ export class HexPackReader {
               `Full archive response truncated: got ${first.bytes.byteLength} of ${header.totalArchiveBytes} bytes`,
             );
           }
-          this.fullArchiveBytes =
+          localFull =
             first.bytes.byteLength === header.totalArchiveBytes
               ? first.bytes
               : first.bytes.subarray(0, header.totalArchiveBytes);
         } else {
-          this.initialPrefetch = first.bytes;
+          localPrefetch = first.bytes;
         }
 
-        // Read Root Directory (Mode 1) or Whole Body (Mode 0).
-        const rootSpan = await this.fetchRawSpan(
-          header.rootDirOffset,
-          header.rootDirLength,
-          header.totalArchiveBytes,
-          bootMeter,
-          internalSignal,
-        );
+        // Obtain Root Directory (Mode 1) or Whole Body (Mode 0) using local boot state only.
+        let rootBytes: Uint8Array;
+        const rootEnd = header.rootDirOffset + header.rootDirLength;
+        if (localFull !== null) {
+          rootBytes = localFull.subarray(header.rootDirOffset, rootEnd);
+        } else if (localPrefetch !== null && rootEnd <= localPrefetch.byteLength) {
+          rootBytes = localPrefetch.subarray(header.rootDirOffset, rootEnd);
+        } else {
+          let more;
+          try {
+            more = await this.source.read(header.rootDirOffset, header.rootDirLength, {
+              signal: internalSignal,
+              ifMatch: this.conditionalRequests ? localEtag : undefined,
+            });
+          } catch (err) {
+            if (err instanceof NetworkError && err.status === 416) {
+              throw new StalePackError(
+                `Remote archive shrank or changed mid-read (HTTP 416 fetching root directory)`,
+                localEtag,
+              );
+            }
+            throw err;
+          }
+          localEtag = this.checkEtagPair(localEtag, more.etag);
+          localRequests += 1;
+          localBytesFetched += more.bytes.byteLength;
 
-        const actualRootCrc = crc32(rootSpan.bytes);
+          if (more.fullArchive) {
+            if (more.bytes.byteLength !== header.totalArchiveBytes) {
+              throw new InvalidPackError(
+                `Archive total size (${more.bytes.byteLength}) does not match header (${header.totalArchiveBytes})`,
+              );
+            }
+            localFull = more.bytes;
+            rootBytes = localFull.subarray(header.rootDirOffset, rootEnd);
+          } else {
+            if (
+              more.totalLength !== undefined &&
+              more.totalLength !== header.totalArchiveBytes
+            ) {
+              throw new InvalidPackError(
+                `Source totalLength (${more.totalLength}) disagrees with header (${header.totalArchiveBytes})`,
+              );
+            }
+            if (more.bytes.byteLength < header.rootDirLength) {
+              throw new InvalidPackError(
+                `Short read for root directory: got ${more.bytes.byteLength} of ${header.rootDirLength} bytes`,
+              );
+            }
+            rootBytes = more.bytes.subarray(0, header.rootDirLength);
+          }
+        }
+
+        const actualRootCrc = crc32(rootBytes);
         if (actualRootCrc !== header.rootDirCrc32) {
           throw new InvalidPackError(
             `Root directory / body CRC32 mismatch (expected 0x${header.rootDirCrc32.toString(16)}, got 0x${actualRootCrc.toString(16)})`,
@@ -368,7 +459,7 @@ export class HexPackReader {
         }
 
         const decompressedRoot = await decompressBytes(
-          rootSpan.bytes,
+          rootBytes,
           header.internalCompression,
           this.maxDecompressedBytes,
           this.codecs,
@@ -377,7 +468,7 @@ export class HexPackReader {
         let opened: OpenedArchive;
         if (header.mode === MODE_WHOLE) {
           const wholeMap = decodeWholeBody(decompressedRoot, header);
-          opened = { header, rootDir: null, wholeMap };
+          opened = { header, rootDir: null, wholeMap, etag: localEtag };
         } else {
           const rootDir = decodeDirectory(decompressedRoot, {
             allowLeafPointers: header.hasLeafDirs,
@@ -385,15 +476,28 @@ export class HexPackReader {
             dataLength: header.dataLength,
             payloadCompressionId: header.payloadCompressionId,
           });
-          opened = { header, rootDir, wholeMap: null };
+          opened = { header, rootDir, wholeMap: null, etag: localEtag };
         }
 
-        bootHttpRequests = bootMeter.httpRequests;
-        bootBytesFetched = bootMeter.bytesFetched;
-        return { value: opened, bytes: Math.max(128, decompressedRoot.byteLength) };
+        // Atomic commit ONLY after full validation & decode succeeded.
+        this.etag = localEtag;
+        this.fullArchiveBytes = localFull;
+        this.initialPrefetch = localPrefetch;
+        bootHttpRequests = localRequests;
+        bootBytesFetched = localBytesFetched;
+
+        const cacheCost =
+          header.mode === MODE_WHOLE
+            ? Math.max(128, decompressedRoot.byteLength)
+            : Math.max(128, (opened.rootDir?.length ?? 0) * 40 + HEADER_BYTES);
+        return { value: opened, bytes: cacheCost };
       },
       signal,
     );
+
+    if (this.etag === undefined && value.etag !== undefined) {
+      this.etag = value.etag;
+    }
 
     if (fromCache) {
       meter.cacheHits += 1;
@@ -417,10 +521,13 @@ export class HexPackReader {
     return opened.header;
   }
 
-  /** Read and parse the optional JSON metadata section (returns `null` if archive has no metadata). */
-  async getMetadata<T = unknown>(options?: {
+  /**
+   * Read, CRC32-verify, and decompress the raw optional metadata section as bytes
+   * (returns `null` if archive has no metadata). Works for both JSON and custom binary metadata.
+   */
+  async getRawMetadata(options?: {
     readonly signal?: AbortSignal | undefined;
-  }): Promise<T | null> {
+  }): Promise<Uint8Array | null> {
     const meter: CallMeter = {
       httpRequests: 0,
       bytesFetched: 0,
@@ -429,13 +536,13 @@ export class HexPackReader {
       spansRequested: 0,
     };
     const opened = await this.ensureOpened(meter, options?.signal);
-    if (this.metadataLoaded) {
-      return this.cachedMetadata as T | null;
+    if (this.rawMetadataLoaded) {
+      return this.cachedRawMetadata ? this.cachedRawMetadata.slice() : null;
     }
     const { header } = opened;
     if (header.metadataLength === 0) {
-      this.metadataLoaded = true;
-      this.cachedMetadata = null;
+      this.rawMetadataLoaded = true;
+      this.cachedRawMetadata = null;
       return null;
     }
     const rawMeta = await this.fetchRawSpan(
@@ -457,18 +564,25 @@ export class HexPackReader {
       this.maxDecompressedBytes,
       this.codecs,
     );
-    let parsed: unknown;
+    this.rawMetadataLoaded = true;
+    this.cachedRawMetadata = decompressed;
+    return decompressed.slice();
+  }
+
+  /** Read and parse the optional UTF-8 JSON metadata section (returns `null` if archive has no metadata). */
+  async getMetadata<T = unknown>(options?: {
+    readonly signal?: AbortSignal | undefined;
+  }): Promise<T | null> {
+    const raw = await this.getRawMetadata(options);
+    if (raw === null) return null;
     try {
-      parsed = JSON.parse(TEXT_DECODER.decode(decompressed));
+      return JSON.parse(TEXT_DECODER.decode(raw)) as T;
     } catch (err) {
       throw new InvalidPackError(
         `Invalid UTF-8 JSON metadata: ${err instanceof Error ? err.message : String(err)}`,
         { cause: err },
       );
     }
-    this.metadataLoaded = true;
-    this.cachedMetadata = parsed;
-    return parsed as T;
   }
 
   private mergePlanOptions(callOpts?: ReadCallOptions): RangePlanOptions {
@@ -491,7 +605,7 @@ export class HexPackReader {
     const seen = new Set<string>();
 
     for (const ptr of leafPointers) {
-      const cacheKey = `leaf:${ptr.offset}:${ptr.length}`;
+      const cacheKey = this.leafCacheKey(ptr.offset, ptr.length);
       if (seen.has(cacheKey)) continue;
       seen.add(cacheKey);
       const cached = this.leafCache.peek(cacheKey);
@@ -509,7 +623,28 @@ export class HexPackReader {
 
     if (uncached.length === 0) return resolved;
 
-    // Single leaf uses SharedPromiseCache directly (singleflight across concurrent requests).
+    const decodeAndCacheLeaf = async (
+      cacheKey: string,
+      rawBytes: Uint8Array,
+    ): Promise<readonly DirectoryEntry[]> => {
+      const decompressed = await decompressBytes(
+        rawBytes,
+        header.internalCompression,
+        this.maxDecompressedBytes,
+        this.codecs,
+      );
+      const entries = decodeDirectory(decompressed, {
+        allowLeafPointers: false,
+        leafDirsLength: header.leafDirsLength,
+        dataLength: header.dataLength,
+        payloadCompressionId: header.payloadCompressionId,
+      });
+      this.leafCache.set(cacheKey, entries, Math.max(64, entries.length * 40));
+      resolved.set(cacheKey, entries);
+      return entries;
+    };
+
+    // Single uncached leaf uses SharedPromiseCache directly (singleflight when enabled).
     if (uncached.length === 1) {
       const target = uncached[0]!;
       let leafReqs = 0;
@@ -559,9 +694,34 @@ export class HexPackReader {
       return resolved;
     }
 
-    // Multiple uncached leaf directories: coalesce into bounded HTTP Range requests.
+    // Multiple uncached leaf directories: separate locally-prefetched vs remote before planRanges().
+    const localTargets: typeof uncached = [];
+    const remoteTargets: typeof uncached = [];
+    for (const target of uncached) {
+      if (this.isLocallyCovered(target.absOffset, target.length)) {
+        localTargets.push(target);
+      } else {
+        remoteTargets.push(target);
+      }
+    }
+
+    await Promise.all(
+      localTargets.map(async (target) => {
+        const raw = await this.fetchRawSpan(
+          target.absOffset,
+          target.length,
+          header.totalArchiveBytes,
+          meter,
+          signal,
+        );
+        await decodeAndCacheLeaf(target.cacheKey, raw.bytes);
+      }),
+    );
+
+    if (remoteTargets.length === 0) return resolved;
+
     const planned = planRanges(
-      uncached.map((u) => ({ offset: u.absOffset, length: u.length })),
+      remoteTargets.map((u) => ({ offset: u.absOffset, length: u.length })),
       planOpts,
     );
     const fetchedSpans = await Promise.all(
@@ -578,7 +738,7 @@ export class HexPackReader {
     );
 
     await Promise.all(
-      uncached.map(async (target) => {
+      remoteTargets.map(async (target) => {
         const container = fetchedSpans.find(
           (s) =>
             target.absOffset >= s.offset &&
@@ -593,20 +753,7 @@ export class HexPackReader {
           target.absOffset - container.offset,
           target.absOffset - container.offset + target.length,
         );
-        const decompressed = await decompressBytes(
-          slice,
-          header.internalCompression,
-          this.maxDecompressedBytes,
-          this.codecs,
-        );
-        const entries = decodeDirectory(decompressed, {
-          allowLeafPointers: false,
-          leafDirsLength: header.leafDirsLength,
-          dataLength: header.dataLength,
-          payloadCompressionId: header.payloadCompressionId,
-        });
-        this.leafCache.set(target.cacheKey, entries, Math.max(64, entries.length * 40));
-        resolved.set(target.cacheKey, entries);
+        await decodeAndCacheLeaf(target.cacheKey, slice);
       }),
     );
 
@@ -645,7 +792,7 @@ export class HexPackReader {
         signal,
       );
       for (const { key, leafPtr } of leafLookups) {
-        const cacheKey = `leaf:${leafPtr.offset}:${leafPtr.length}`;
+        const cacheKey = this.leafCacheKey(leafPtr.offset, leafPtr.length);
         const leafEntries = leafMap.get(cacheKey);
         const hit = leafEntries ? lookupDirectory(leafEntries, key) : null;
         out.set(key, hit && hit.runLength > 0 ? hit : null);
@@ -707,9 +854,13 @@ export class HexPackReader {
     if (header.mode === MODE_WHOLE) {
       const wholeMap = opened.wholeMap!;
       for (const key of keys) {
-        const val = wholeMap.get(key) ?? null;
-        values.set(key, val);
-        if (val !== null) meter.usefulBytes += val.byteLength;
+        const val = wholeMap.get(key);
+        if (val !== undefined) {
+          values.set(key, val.slice());
+          meter.usefulBytes += val.byteLength;
+        } else {
+          values.set(key, null);
+        }
       }
       return { values, stats: finalizeStats(header.mode, meter, startMs) };
     }
@@ -753,11 +904,7 @@ export class HexPackReader {
     // Partition spans already resident in initialPrefetch/fullArchive vs needing range fetch.
     const remoteSpans: RangeSpan[] = [];
     for (const span of rawSpansToFetch) {
-      const locallyCovered =
-        this.fullArchiveBytes !== null ||
-        (this.initialPrefetch !== null &&
-          span.offset + span.length <= this.initialPrefetch.byteLength);
-      if (!locallyCovered) {
+      if (!this.isLocallyCovered(span.offset, span.length)) {
         remoteSpans.push(span);
       }
     }
@@ -807,8 +954,8 @@ export class HexPackReader {
           this.maxDecompressedBytes,
           this.codecs,
         );
-        for (const k of group.keys) {
-          values.set(k, decoded);
+        for (let i = 0; i < group.keys.length; i += 1) {
+          values.set(group.keys[i]!, i === 0 ? decoded : decoded.slice());
         }
       }),
     );
@@ -850,7 +997,8 @@ export class HexPackReader {
     if (header.mode === MODE_WHOLE) {
       const wholeMap = opened.wholeMap!;
       for (const key of keys) {
-        yield { key, value: wholeMap.get(key) ?? null };
+        const val = wholeMap.get(key);
+        yield { key, value: val !== undefined ? val.slice() : null };
       }
       return;
     }
@@ -884,11 +1032,45 @@ export class HexPackReader {
     const groupsList = Array.from(presentGroups.values());
     if (groupsList.length === 0) return;
 
+    // Partition locally-covered groups vs remote groups before calling planRanges().
+    const localGroups: typeof groupsList = [];
+    const remoteGroups: typeof groupsList = [];
+    for (const g of groupsList) {
+      if (this.isLocallyCovered(g.absOffset, g.length)) {
+        localGroups.push(g);
+      } else {
+        remoteGroups.push(g);
+      }
+    }
+
+    for (const group of localGroups) {
+      const raw = await this.fetchRawSpan(
+        group.absOffset,
+        group.length,
+        header.totalArchiveBytes,
+        meter,
+        signal,
+      );
+      const decoded = await decompressBytes(
+        raw.bytes,
+        header.payloadCompression,
+        this.maxDecompressedBytes,
+        this.codecs,
+      );
+      for (let i = 0; i < group.keys.length; i += 1) {
+        yield { key: group.keys[i]!, value: i === 0 ? decoded : decoded.slice() };
+      }
+    }
+
+    if (remoteGroups.length === 0) return;
+
+    remoteGroups.sort((a, b) => a.absOffset - b.absOffset);
     const planned = planRanges(
-      groupsList.map((g) => ({ offset: g.absOffset, length: g.length })),
+      remoteGroups.map((g) => ({ offset: g.absOffset, length: g.length })),
       planOpts,
     );
 
+    let cursor = 0;
     for (const span of planned) {
       const spanEnd = span.offset + span.length;
       const raw = await this.fetchRawSpan(
@@ -898,10 +1080,15 @@ export class HexPackReader {
         meter,
         signal,
       );
-      const matching = groupsList.filter(
-        (g) => g.absOffset >= span.offset && g.absOffset + g.length <= spanEnd,
-      );
-      for (const group of matching) {
+      while (cursor < remoteGroups.length && remoteGroups[cursor]!.absOffset < span.offset) {
+        cursor += 1;
+      }
+      while (
+        cursor < remoteGroups.length &&
+        remoteGroups[cursor]!.absOffset + remoteGroups[cursor]!.length <= spanEnd
+      ) {
+        const group = remoteGroups[cursor]!;
+        cursor += 1;
         const onDisk = raw.bytes.subarray(
           group.absOffset - span.offset,
           group.absOffset - span.offset + group.length,
@@ -912,8 +1099,8 @@ export class HexPackReader {
           this.maxDecompressedBytes,
           this.codecs,
         );
-        for (const k of group.keys) {
-          yield { key: k, value: decoded };
+        for (let i = 0; i < group.keys.length; i += 1) {
+          yield { key: group.keys[i]!, value: i === 0 ? decoded : decoded.slice() };
         }
       }
     }
@@ -937,10 +1124,10 @@ export class HexPackReader {
     const opened = await this.ensureOpened(meter, signal);
     const { header } = opened;
 
-    // 1. Verify optional metadata section.
+    // 1. Verify optional metadata section (CRC32 + decompression; supports both JSON & raw binary).
     if (header.metadataLength > 0) {
       try {
-        await this.getMetadata({ signal });
+        await this.getRawMetadata({ signal });
       } catch (err) {
         issues.push(`Metadata verification failed: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -1042,16 +1229,18 @@ export class HexPackReader {
       );
     }
 
-    // 3. Optional deep check: decompress every unique payload blob in the Data Section.
+    // 3. Optional deep check: O(N) sorted cursor scan decompressing every unique payload blob.
     if (deep && uniqueSpans.size > 0) {
-      const spans = Array.from(uniqueSpans.values());
+      const spans = Array.from(uniqueSpans.values()).sort((a, b) => a.offset - b.offset);
       const planned = planRanges(spans, {
         maxGapBytes: 64 * 1024,
         maxRequests: Math.max(1, Math.ceil(spans.length / 64)),
         maxSpanBytes: 8 * 1024 * 1024,
       });
 
+      let cursor = 0;
       for (const batchSpan of planned) {
+        const batchEnd = batchSpan.offset + batchSpan.length;
         try {
           const rawBatch = await this.fetchRawSpan(
             batchSpan.offset,
@@ -1060,12 +1249,12 @@ export class HexPackReader {
             meter,
             signal,
           );
-          const matching = spans.filter(
-            (s) =>
-              s.offset >= batchSpan.offset &&
-              s.offset + s.length <= batchSpan.offset + batchSpan.length,
-          );
-          for (const s of matching) {
+          while (cursor < spans.length && spans[cursor]!.offset < batchSpan.offset) {
+            cursor += 1;
+          }
+          while (cursor < spans.length && spans[cursor]!.offset + spans[cursor]!.length <= batchEnd) {
+            const s = spans[cursor]!;
+            cursor += 1;
             const slice = rawBatch.bytes.subarray(
               s.offset - batchSpan.offset,
               s.offset - batchSpan.offset + s.length,
@@ -1081,6 +1270,9 @@ export class HexPackReader {
           issues.push(
             `Deep payload check failed at offset ${batchSpan.offset}: ${err instanceof Error ? err.message : String(err)}`,
           );
+          while (cursor < spans.length && spans[cursor]!.offset + spans[cursor]!.length <= batchEnd) {
+            cursor += 1;
+          }
         }
       }
     }

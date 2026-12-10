@@ -31,7 +31,16 @@ async function cmdInspect(filePath, asJson) {
   const { source, reader } = await openFileReader(filePath);
   try {
     const header = await reader.getHeader();
-    const metadata = await reader.getMetadata();
+    let metadata = null;
+    let rawMetaBytes = null;
+    if (header.metadataLength > 0) {
+      rawMetaBytes = await reader.getRawMetadata();
+      try {
+        metadata = rawMetaBytes ? JSON.parse(new TextDecoder().decode(rawMetaBytes)) : null;
+      } catch {
+        metadata = { binaryBytes: rawMetaBytes?.byteLength ?? 0 };
+      }
+    }
     const dedupPct =
       header.entryCount > 0
         ? ((1 - header.uniquePayloadCount / header.entryCount) * 100).toFixed(1)

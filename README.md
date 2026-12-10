@@ -149,6 +149,19 @@ const customSource: ByteSource = {
     return { bytes: chunk.bytes, totalLength: chunk.size, etag: chunk.etag };
   },
 };
+
+// Request-isolated edge workers: share pure-data directories across requests with zero shared I/O promises
+import { HexPackCache } from "@kviria/hexpack";
+const sharedDirCache = new HexPackCache(4 * 1024 * 1024);
+
+export async function handleRequest(bucket: MyBucket, key: string, cells: string[]) {
+  const reader = HexPackReader.fromSource(myBucketSource(bucket, key), {
+    cache: sharedDirCache,
+    cacheKey: key,
+    deduplicateInFlight: false,
+  });
+  return reader.getMany(cells);
+}
 ```
 
 ### 4. CLI Inspector & Verifier

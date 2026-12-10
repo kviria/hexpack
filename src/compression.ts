@@ -212,7 +212,7 @@ export async function decompressBytes(
       if (data.byteLength > maxBytes) {
         throw new DecompressionLimitError(maxBytes);
       }
-      return data;
+      return data.slice();
     case "gzip":
     case "deflate-raw":
       return webStreamDecompress(data, compression, maxBytes);

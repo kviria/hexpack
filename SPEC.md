@@ -108,7 +108,7 @@ Readers MUST verify `magic`, `version`, `headerCrc32`, `mode`, `reserved == 0`, 
 
 ## 5. Metadata Section (Optional)
 
-When `metadataLength > 0`, bytes `[metadataOffset, metadataOffset + metadataLength)` are checked against `metadataCrc32`, decompressed with `internalCompression`, and interpreted as UTF-8 encoded JSON (typically a JSON object).
+When `metadataLength > 0`, bytes `[metadataOffset, metadataOffset + metadataLength)` are checked against `metadataCrc32` and decompressed with `internalCompression`. By convention metadata is UTF-8 encoded JSON (typically a JSON object), though applications may also store arbitrary binary metadata and read it as raw bytes.
 
 ---
 

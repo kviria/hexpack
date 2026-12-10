@@ -1,3 +1,5 @@
+import { DEFAULT_CACHE_MAX_BYTES } from "./types.js";
+
 /** Bounded byte-budget LRU cache backed by Map insertion order. */
 export class ByteLruCache<V> {
   private readonly map = new Map<string, { value: V; bytes: number }>();
@@ -39,9 +41,47 @@ export class ByteLruCache<V> {
     }
   }
 
+  deletePrefix(prefix: string): void {
+    for (const [key, entry] of this.map) {
+      if (key.startsWith(prefix)) {
+        this.map.delete(key);
+        this.totalBytes -= entry.bytes;
+      }
+    }
+  }
+
   clear(): void {
     this.map.clear();
     this.totalBytes = 0;
+  }
+}
+
+/**
+ * Pure-data bounded LRU directory cache safe to share across requests and archives
+ * (including request-isolated edge runtimes, since it stores zero in-flight I/O promises).
+ */
+export class HexPackCache {
+  readonly store: ByteLruCache<unknown>;
+
+  constructor(maxBytes = DEFAULT_CACHE_MAX_BYTES) {
+    this.store = new ByteLruCache<unknown>(maxBytes);
+  }
+
+  get byteSize(): number {
+    return this.store.byteSize;
+  }
+
+  get size(): number {
+    return this.store.size;
+  }
+
+  /** Evict all cached entries associated with one archive `cacheKey`. */
+  evict(cacheKey: string): void {
+    this.store.deletePrefix(`${cacheKey}\0`);
+  }
+
+  clear(): void {
+    this.store.clear();
   }
 }
 
@@ -63,16 +103,19 @@ function createAbortError(signal: AbortSignal): Error {
 }
 
 /**
- * Singleflight cache that shares in-flight promises across concurrent callers while
- * keeping each caller's `AbortSignal` isolated: aborting one caller rejects only that
- * caller immediately and aborts the underlying loader only if zero waiters remain.
+ * Singleflight cache that optionally shares in-flight promises across concurrent callers while
+ * keeping each caller's `AbortSignal` isolated. Set `deduplicateInFlight = false` in
+ * request-isolated runtimes where concurrent requests must not await each other's I/O promises.
  */
 export class SharedPromiseCache<V> {
   private readonly lru: ByteLruCache<V>;
   private readonly inFlight = new Map<string, InFlight<V>>();
+  private readonly deduplicateInFlight: boolean;
 
-  constructor(maxBytes: number) {
-    this.lru = new ByteLruCache<V>(maxBytes);
+  constructor(maxBytesOrLru: number | ByteLruCache<V>, deduplicateInFlight = true) {
+    this.lru =
+      typeof maxBytesOrLru === "number" ? new ByteLruCache<V>(maxBytesOrLru) : maxBytesOrLru;
+    this.deduplicateInFlight = deduplicateInFlight;
   }
 
   get byteSize(): number {
@@ -87,6 +130,16 @@ export class SharedPromiseCache<V> {
     this.lru.set(key, value, bytes);
   }
 
+  deletePrefix(prefix: string): void {
+    this.lru.deletePrefix(prefix);
+    for (const [k, entry] of this.inFlight) {
+      if (k.startsWith(prefix)) {
+        entry.controller.abort();
+        this.inFlight.delete(k);
+      }
+    }
+  }
+
   clear(): void {
     this.lru.clear();
     for (const entry of this.inFlight.values()) {
@@ -97,7 +150,7 @@ export class SharedPromiseCache<V> {
 
   async getOrLoad(
     key: string,
-    loader: (internalSignal: AbortSignal) => Promise<{ readonly value: V; readonly bytes: number }>,
+    loader: (internalSignal?: AbortSignal) => Promise<{ readonly value: V; readonly bytes: number }>,
     callerSignal?: AbortSignal,
   ): Promise<{ readonly value: V; readonly fromCache: boolean }> {
     if (callerSignal?.aborted) {
@@ -107,6 +160,13 @@ export class SharedPromiseCache<V> {
     const cached = this.lru.get(key);
     if (cached !== undefined) {
       return { value: cached, fromCache: true };
+    }
+
+    // Request-isolated mode: execute loader directly in caller's own I/O context (zero shared promises).
+    if (!this.deduplicateInFlight) {
+      const { value, bytes } = await loader(callerSignal);
+      this.lru.set(key, value, bytes);
+      return { value, fromCache: false };
     }
 
     let flight = this.inFlight.get(key);

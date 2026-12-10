@@ -1,4 +1,4 @@
-export { ByteLruCache, SharedPromiseCache } from "./cache.js";
+export { ByteLruCache, HexPackCache, SharedPromiseCache } from "./cache.js";
 export {
   compressBytes,
   compressionIdToName,
@@ -69,6 +69,7 @@ export {
   type FetchSourceOptions,
   type GetManyResult,
   type GetResult,
+  type HexPackCacheLike,
   type HexPackHeader,
   type HexPackReaderOptions,
   type KeyInput,

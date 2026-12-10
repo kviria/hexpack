@@ -175,11 +175,36 @@ export interface FetchSourceOptions {
   readonly conditionalRequests?: boolean | undefined;
 }
 
+export interface HexPackCacheLike {
+  readonly store: {
+    get(key: string): unknown;
+    set(key: string, value: unknown, bytes: number): void;
+    deletePrefix(prefix: string): void;
+    clear(): void;
+    readonly byteSize: number;
+    readonly size: number;
+  };
+  evict(cacheKey: string): void;
+}
+
 export interface HexPackReaderOptions {
   /** Initial prefix read size in bytes (`Range: bytes=0-(prefetchBytes-1)`). Default `131072` (128 KiB). */
   readonly prefetchBytes?: number | undefined;
-  /** Bounded in-memory LRU cache budget in bytes for parsed directories and whole-pack bodies. Default `4194304` (4 MiB). */
+  /** Bounded in-memory LRU directory cache budget in bytes (ignored when `cache` is provided). Default `4194304` (4 MiB). */
   readonly cacheMaxBytes?: number | undefined;
+  /**
+   * Optional external pure-data `HexPackCache` safe to share across per-request readers and multiple
+   * archives (including request-isolated edge runtimes).
+   */
+  readonly cache?: HexPackCacheLike | undefined;
+  /** Namespace key inside `cache` when sharing one `HexPackCache` across multiple archives. */
+  readonly cacheKey?: string | undefined;
+  /**
+   * Deduplicate concurrent in-flight header/directory fetches within this reader (`SharedPromiseCache`).
+   * Default `true` (ideal for browsers and Node.js). Set `false` in request-isolated edge runtimes
+   * where concurrent requests must not await each other's I/O promises.
+   */
+  readonly deduplicateInFlight?: boolean | undefined;
   /** Maximum allowed decompressed bytes per stream (decompression bomb guard). Default `16777216` (16 MiB). */
   readonly maxDecompressedBytes?: number | undefined;
   /** Validate ETag consistency across ranged reads. Default `"strict"`. */
