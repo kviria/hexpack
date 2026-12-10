@@ -247,7 +247,7 @@
     <aside>
       <div>
         <h1>@kviria/hexpack</h1>
-        <div class="subtitle">HPK1 v1 prefix-first archive &amp; HTTP Range locality playground</div>
+        <div class="subtitle">HPK1 prefix-first archive &amp; HTTP Range locality playground</div>
       </div>
 
       <div class="card">
@@ -399,11 +399,12 @@
       return buf;
     }
 
-    function rangeSimSource(bytes) {
+    function rangeSimSource(bytes, onRead) {
       const base = bufferSource(bytes, { etag: '"demo-v1"' });
       return {
         async read(offset, length, opts) {
           const r = await base.read(offset, length, opts);
+          if (onRead) onRead({ offset, length: r.bytes.byteLength });
           return { ...r, fullArchive: offset === 0 && offset + length >= bytes.byteLength };
         },
         size: base.size,
@@ -423,7 +424,8 @@
           const idx = y * side + x;
           const hash = BigInt((((idx * 2654435761) >>> 0) ^ (y * 2246822519)) >>> 0);
           const key = 0x892830000000000n | (hash << 12n) | BigInt(idx & 0xfff);
-          const coord = [37.7 + y * 0.002, -122.5 + x * 0.002];
+          // 0.01 deg spacing ensures every grid cell maps to a distinct order-16 Hilbert bucket.
+          const coord = [37.7 + y * 0.01, -122.5 + x * 0.01];
           const value = preset === "rural"
             ? new TextEncoder().encode(`rural-${idx % 4}-cell-${idx}`)
             : makeBlob(idx, payloadLen);
@@ -433,22 +435,26 @@
         }
       }
 
-      // Compute physical curve visualization order.
+      // Compute exact physical data order matching encodePack()'s tie-breaker.
       const orderedCells = [...cells];
       if (layout === "hilbert") {
-        orderedCells.sort((a, b) => latLngToHilbert(a.coord[0], a.coord[1], 16) - latLngToHilbert(b.coord[0], b.coord[1], 16));
+        orderedCells.sort((a, b) => {
+          const diff = latLngToHilbert(a.coord[0], a.coord[1], 16) - latLngToHilbert(b.coord[0], b.coord[1], 16);
+          if (diff !== 0) return diff;
+          return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+        });
       } else if (layout === "morton") {
-        orderedCells.sort((a, b) => latLngToMorton(a.coord[0], a.coord[1], 16) - latLngToMorton(b.coord[0], b.coord[1], 16));
+        orderedCells.sort((a, b) => {
+          const diff = latLngToMorton(a.coord[0], a.coord[1], 16) - latLngToMorton(b.coord[0], b.coord[1], 16);
+          if (diff !== 0) return diff;
+          return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+        });
       } else {
         orderedCells.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
       }
 
       const encodeInputs = cells.map((c) => {
         if (layout === "hilbert") return { key: c.key, value: c.value, coord: c.coord };
-        if (layout === "morton") {
-          // Demo Morton physical ordering via synthetic Morton-derived rank
-          return { key: c.key, value: c.value };
-        }
         return { key: c.key, value: c.value };
       });
 
@@ -462,12 +468,16 @@
         metadata: { preset, layout, cells: cells.length },
       });
 
-      const reader = HexPackReader.fromSource(rangeSimSource(archiveBytes), {
-        prefetchBytes: preset === "twolevel" ? 1024 : 32 * 1024,
-      });
+      let recordedReads = [];
+      const reader = HexPackReader.fromSource(
+        rangeSimSource(archiveBytes, (span) => recordedReads.push(span)),
+        {
+          prefetchBytes: preset === "twolevel" ? 1024 : 8 * 1024,
+        },
+      );
       const header = await reader.getHeader();
 
-      // Track approximate physical offsets for visualization bar.
+      // Exact physical offsets of each unique payload in the Data Section.
       const cellOffsets = new Map();
       let cursor = header.dataOffset;
       for (const c of orderedCells) {
@@ -484,10 +494,16 @@
         archiveBytes,
         header,
         reader,
+        takeReads: () => {
+          const out = recordedReads;
+          recordedReads = [];
+          return out;
+        },
         cellOffsets,
         hoverX: Math.min(state.hoverX, side - 1),
         hoverY: Math.min(state.hoverY, side - 1),
       };
+      state.takeReads(); // clear GET #1 boot reads
 
       await runQuery();
     }
@@ -536,12 +552,14 @@
         useful = rawSpans.reduce((a, s) => a + s.length, 0);
         fetched = planned.reduce((a, s) => a + s.length, 0);
       } else {
+        state.takeReads();
         const res = await state.reader.getMany(keys, { maxGapBytes, maxRequests });
+        const actualReads = state.takeReads();
         gets = res.stats.httpRequests;
         fetched = res.stats.bytesFetched;
         useful = res.stats.usefulBytes;
         rawSpans = keys.map((k) => state.cellOffsets.get(k)).filter(Boolean);
-        planned = planRanges(rawSpans, { maxGapBytes, maxRequests });
+        planned = actualReads;
       }
 
       state.lastSpans = rawSpans;
@@ -557,7 +575,9 @@
       els.spanSummary.textContent =
         header.mode === 0
           ? `Mode 0 single-GET archive (${header.totalArchiveBytes} B) — entire pack fetched in GET #1, 0 follow-up requests.`
-          : `${keys.length} cells -> ${planned.length} coalesced Range GET(s): ` +
+          : planned.length === 0
+          ? `${keys.length} cells served from initial GET #1 prefix cache (0 extra Range GETs).`
+          : `${keys.length} cells -> ${planned.length} Range GET(s) totaling ${fmtKiB(fetched)}: ` +
             planned.map((s) => `[${s.offset}..${s.offset + s.length - 1}] (${fmtKiB(s.length)})`).join("  ");
 
       drawGrid();
