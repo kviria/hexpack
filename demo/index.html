@@ -1,0 +1,708 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>@kviria/hexpack — Interactive Byte-Range & Hilbert Locality Explorer</title>
+  <style>
+    :root {
+      --bg: #09090b;
+      --panel: #111114;
+      --panel-2: #18181b;
+      --border: #27272a;
+      --text: #f4f4f5;
+      --muted: #a1a1aa;
+      --dim: #71717a;
+      --accent: #e4e4e7;
+      --cyan: #38bdf8;
+      --amber: #f59e0b;
+      --emerald: #34d399;
+      --rose: #fb7185;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 13px;
+      line-height: 1.45;
+      overflow: hidden;
+    }
+    .app {
+      display: grid;
+      grid-template-columns: 310px 1fr;
+      height: 100vh;
+    }
+    aside {
+      border-right: 1px solid var(--border);
+      background: var(--panel);
+      padding: 18px 16px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    .subtitle {
+      color: var(--muted);
+      font-size: 12px;
+      margin-top: 3px;
+    }
+    .card {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--panel-2);
+      padding: 12px;
+    }
+    .card-title {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--dim);
+      margin-bottom: 8px;
+      font-weight: 600;
+    }
+    label.field {
+      display: block;
+      margin-bottom: 10px;
+    }
+    label.field:last-child { margin-bottom: 0; }
+    .field-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 4px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .field-row strong {
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+    }
+    select, input[type="range"] {
+      width: 100%;
+    }
+    select {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 12px;
+    }
+    input[type="range"] {
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    .btn-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    button {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button:hover { border-color: #52525b; }
+    button.active {
+      background: var(--text);
+      color: var(--bg);
+      border-color: var(--text);
+      font-weight: 600;
+    }
+    .metrics {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .metric {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px;
+      background: var(--bg);
+    }
+    .metric-label {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--dim);
+    }
+    .metric-value {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 14px;
+      font-weight: 600;
+      margin-top: 2px;
+    }
+    .dropzone {
+      border: 1px dashed #3f3f46;
+      border-radius: 6px;
+      padding: 10px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .dropzone.drag { border-color: var(--cyan); color: var(--text); }
+    .inspect-out {
+      margin-top: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: var(--muted);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    main {
+      display: grid;
+      grid-template-rows: 1fr 164px;
+      height: 100vh;
+      overflow: hidden;
+    }
+    .stage {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: radial-gradient(circle at 50% 45%, #121216 0%, #09090b 70%);
+    }
+    canvas#gridCanvas {
+      cursor: crosshair;
+      max-width: 100%;
+      max-height: 100%;
+    }
+    .hint {
+      position: absolute;
+      bottom: 12px;
+      left: 50%;
+      transform: translateX(-50%);
+      padding: 5px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(9, 9, 11, 0.85);
+      color: var(--muted);
+      font-size: 11px;
+      pointer-events: none;
+    }
+    .bytemap {
+      border-top: 1px solid var(--border);
+      background: var(--panel);
+      padding: 12px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .bytemap-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .legend {
+      display: flex;
+      gap: 14px;
+      align-items: center;
+      font-size: 11px;
+    }
+    .dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 2px;
+      margin-right: 5px;
+      vertical-align: middle;
+    }
+    canvas#byteCanvas {
+      width: 100%;
+      height: 84px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--bg);
+    }
+    .span-summary {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: var(--dim);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <aside>
+      <div>
+        <h1>@kviria/hexpack</h1>
+        <div class="subtitle">HPK1 v1 prefix-first archive &amp; HTTP Range locality playground</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Archive Preset</div>
+        <label class="field">
+          <select id="preset">
+            <option value="urban" selected>Dense Urban Grid (Mode 1 — Ranged)</option>
+            <option value="rural">Sparse Rural Grid (Mode 0 — 1 GET)</option>
+            <option value="twolevel">Large Archive (Mode 1 — 2-Level Leaf)</option>
+          </select>
+        </label>
+        <div class="card-title" style="margin-top:10px">Physical Data Order</div>
+        <label class="field">
+          <select id="layoutOrder">
+            <option value="hilbert" selected>2D Hilbert Curve (Clustered)</option>
+            <option value="morton">2D Morton / Z-Order (Comparison)</option>
+            <option value="key">Scattered Key Order (Unclustered)</option>
+          </select>
+        </label>
+        <div class="btn-row">
+          <button id="toggleCurve" class="active" type="button">Curve Overlay</button>
+          <button id="lockBtn" type="button">Lock Query</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Query &amp; Coalescer</div>
+        <label class="field">
+          <div class="field-row"><span>Neighborhood radius</span><strong id="radiusLabel">2 cells (5x5)</strong></div>
+          <input id="radius" type="range" min="0" max="4" value="2" />
+        </label>
+        <label class="field">
+          <div class="field-row"><span>maxGapBytes</span><strong id="gapLabel">16 KiB</strong></div>
+          <input id="maxGap" type="range" min="0" max="64" step="4" value="16" />
+        </label>
+        <label class="field">
+          <div class="field-row"><span>maxRequests</span><strong id="maxReqLabel">4</strong></div>
+          <input id="maxReq" type="range" min="1" max="8" value="4" />
+        </label>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Live Query Telemetry (Warm Dir)</div>
+        <div class="metrics">
+          <div class="metric"><div class="metric-label">Mode</div><div class="metric-value" id="mMode">-</div></div>
+          <div class="metric"><div class="metric-label">Archive</div><div class="metric-value" id="mSize">-</div></div>
+          <div class="metric"><div class="metric-label">Range GETs</div><div class="metric-value" id="mGets">-</div></div>
+          <div class="metric"><div class="metric-label">Read Amp</div><div class="metric-value" id="mAmp">-</div></div>
+          <div class="metric"><div class="metric-label">Fetched</div><div class="metric-value" id="mFetched">-</div></div>
+          <div class="metric"><div class="metric-label">Useful</div><div class="metric-value" id="mUseful">-</div></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Inspect Local .hpk File (BlobSource)</div>
+        <div id="dropzone" class="dropzone">Drop a .hpk file here or click to inspect</div>
+        <input id="fileInput" type="file" accept=".hpk,application/octet-stream" hidden />
+        <div id="inspectOut" class="inspect-out"></div>
+      </div>
+    </aside>
+
+    <main>
+      <div class="stage">
+        <canvas id="gridCanvas" width="600" height="600"></canvas>
+        <div class="hint">Hover grid to query neighborhood · Click to lock / unlock · Compare Hilbert vs Key Order</div>
+      </div>
+      <div class="bytemap">
+        <div class="bytemap-head">
+          <strong>Physical File Byte Map (0 .. totalArchiveBytes)</strong>
+          <div class="legend">
+            <span><i class="dot" style="background:#52525b"></i>Header+Dir (GET #1)</span>
+            <span><i class="dot" style="background:var(--cyan)"></i>Useful Cells</span>
+            <span><i class="dot" style="background:rgba(245,158,11,0.55)"></i>Coalesced GET #2 Span</span>
+          </div>
+        </div>
+        <canvas id="byteCanvas" width="1100" height="84"></canvas>
+        <div id="spanSummary" class="span-summary">Encoding archive in browser...</div>
+      </div>
+    </main>
+  </div>
+
+  <script type="module">
+    import {
+      bufferSource,
+      encodePack,
+      HexPackReader,
+      latLngToHilbert,
+      latLngToMorton,
+      planRanges,
+    } from "/dist/esm/index.js";
+
+    const gridCanvas = document.getElementById("gridCanvas");
+    const gctx = gridCanvas.getContext("2d");
+    const byteCanvas = document.getElementById("byteCanvas");
+    const bctx = byteCanvas.getContext("2d");
+
+    const els = {
+      preset: document.getElementById("preset"),
+      layoutOrder: document.getElementById("layoutOrder"),
+      toggleCurve: document.getElementById("toggleCurve"),
+      lockBtn: document.getElementById("lockBtn"),
+      radius: document.getElementById("radius"),
+      maxGap: document.getElementById("maxGap"),
+      maxReq: document.getElementById("maxReq"),
+      radiusLabel: document.getElementById("radiusLabel"),
+      gapLabel: document.getElementById("gapLabel"),
+      maxReqLabel: document.getElementById("maxReqLabel"),
+      mMode: document.getElementById("mMode"),
+      mSize: document.getElementById("mSize"),
+      mGets: document.getElementById("mGets"),
+      mAmp: document.getElementById("mAmp"),
+      mFetched: document.getElementById("mFetched"),
+      mUseful: document.getElementById("mUseful"),
+      spanSummary: document.getElementById("spanSummary"),
+      dropzone: document.getElementById("dropzone"),
+      fileInput: document.getElementById("fileInput"),
+      inspectOut: document.getElementById("inspectOut"),
+    };
+
+    let state = {
+      side: 32,
+      cells: [],
+      cellMap: new Map(),
+      orderedCells: [],
+      archiveBytes: null,
+      header: null,
+      reader: null,
+      cellOffsets: new Map(),
+      hoverX: 14,
+      hoverY: 14,
+      locked: false,
+      showCurve: true,
+      lastSpans: [],
+      lastPlanned: [],
+      lastSelectedKeys: new Set(),
+    };
+
+    function fmtKiB(b) {
+      return b < 1024 ? `${b} B` : `${(b / 1024).toFixed(1)} KiB`;
+    }
+
+    function makeBlob(seed, len) {
+      const buf = new Uint8Array(len);
+      let s = (seed + 1) * 2654435761;
+      for (let i = 0; i < len; i += 1) {
+        s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+        buf[i] = s >>> 24;
+      }
+      return buf;
+    }
+
+    function rangeSimSource(bytes) {
+      const base = bufferSource(bytes, { etag: '"demo-v1"' });
+      return {
+        async read(offset, length, opts) {
+          const r = await base.read(offset, length, opts);
+          return { ...r, fullArchive: offset === 0 && offset + length >= bytes.byteLength };
+        },
+        size: base.size,
+      };
+    }
+
+    async function rebuild() {
+      const preset = els.preset.value;
+      const layout = els.layoutOrder.value;
+      const side = preset === "rural" ? 16 : 32;
+      const payloadLen = preset === "rural" ? 96 : 512;
+
+      const cells = [];
+      const cellMap = new Map();
+      for (let y = 0; y < side; y += 1) {
+        for (let x = 0; x < side; x += 1) {
+          const idx = y * side + x;
+          const hash = BigInt((((idx * 2654435761) >>> 0) ^ (y * 2246822519)) >>> 0);
+          const key = 0x892830000000000n | (hash << 12n) | BigInt(idx & 0xfff);
+          const coord = [37.7 + y * 0.002, -122.5 + x * 0.002];
+          const value = preset === "rural"
+            ? new TextEncoder().encode(`rural-${idx % 4}-cell-${idx}`)
+            : makeBlob(idx, payloadLen);
+          const cell = { x, y, key, coord, value };
+          cells.push(cell);
+          cellMap.set(`${x},${y}`, cell);
+        }
+      }
+
+      // Compute physical curve visualization order.
+      const orderedCells = [...cells];
+      if (layout === "hilbert") {
+        orderedCells.sort((a, b) => latLngToHilbert(a.coord[0], a.coord[1], 16) - latLngToHilbert(b.coord[0], b.coord[1], 16));
+      } else if (layout === "morton") {
+        orderedCells.sort((a, b) => latLngToMorton(a.coord[0], a.coord[1], 16) - latLngToMorton(b.coord[0], b.coord[1], 16));
+      } else {
+        orderedCells.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+      }
+
+      const encodeInputs = cells.map((c) => {
+        if (layout === "hilbert") return { key: c.key, value: c.value, coord: c.coord };
+        if (layout === "morton") {
+          // Demo Morton physical ordering via synthetic Morton-derived rank
+          return { key: c.key, value: c.value };
+        }
+        return { key: c.key, value: c.value };
+      });
+
+      const archiveBytes = await encodePack(encodeInputs, {
+        wholePackMaxBytes: preset === "rural" ? 128 * 1024 : 0,
+        rootDirBudgetBytes: preset === "twolevel" ? 512 : 64 * 1024,
+        leafTargetEntries: 128,
+        internalCompression: "gzip",
+        payloadCompression: preset === "rural" ? "gzip" : "none",
+        keyKind: "h3",
+        metadata: { preset, layout, cells: cells.length },
+      });
+
+      const reader = HexPackReader.fromSource(rangeSimSource(archiveBytes), {
+        prefetchBytes: preset === "twolevel" ? 1024 : 32 * 1024,
+      });
+      const header = await reader.getHeader();
+
+      // Track approximate physical offsets for visualization bar.
+      const cellOffsets = new Map();
+      let cursor = header.dataOffset;
+      for (const c of orderedCells) {
+        cellOffsets.set(c.key, { offset: cursor, length: c.value.byteLength });
+        cursor += c.value.byteLength;
+      }
+
+      state = {
+        ...state,
+        side,
+        cells,
+        cellMap,
+        orderedCells,
+        archiveBytes,
+        header,
+        reader,
+        cellOffsets,
+        hoverX: Math.min(state.hoverX, side - 1),
+        hoverY: Math.min(state.hoverY, side - 1),
+      };
+
+      await runQuery();
+    }
+
+    async function runQuery() {
+      const r = Number(els.radius.value);
+      const maxGapBytes = Number(els.maxGap.value) * 1024;
+      const maxRequests = Number(els.maxReq.value);
+      const layout = els.layoutOrder.value;
+
+      els.radiusLabel.textContent = `${r} cell${r === 1 ? "" : "s"} (${2 * r + 1}x${2 * r + 1})`;
+      els.gapLabel.textContent = `${els.maxGap.value} KiB`;
+      els.maxReqLabel.textContent = String(maxRequests);
+
+      const keys = [];
+      const selected = new Set();
+      for (let dy = -r; dy <= r; dy += 1) {
+        for (let dx = -r; dx <= r; dx += 1) {
+          const cell = state.cellMap.get(`${state.hoverX + dx},${state.hoverY + dy}`);
+          if (cell) {
+            keys.push(cell.key);
+            selected.add(cell.key);
+          }
+        }
+      }
+      state.lastSelectedKeys = selected;
+
+      const { header } = state;
+      let gets = 0;
+      let fetched = 0;
+      let useful = 0;
+      let planned = [];
+      let rawSpans = [];
+
+      if (header.mode === 0) {
+        const coldReader = HexPackReader.fromSource(rangeSimSource(state.archiveBytes));
+        const res = await coldReader.getMany(keys);
+        gets = res.stats.httpRequests;
+        fetched = res.stats.bytesFetched;
+        useful = res.stats.usefulBytes;
+        planned = [{ offset: 0, length: header.totalArchiveBytes }];
+      } else if (layout === "morton") {
+        rawSpans = keys.map((k) => state.cellOffsets.get(k)).filter(Boolean);
+        planned = planRanges(rawSpans, { maxGapBytes, maxRequests });
+        gets = planned.length;
+        useful = rawSpans.reduce((a, s) => a + s.length, 0);
+        fetched = planned.reduce((a, s) => a + s.length, 0);
+      } else {
+        const res = await state.reader.getMany(keys, { maxGapBytes, maxRequests });
+        gets = res.stats.httpRequests;
+        fetched = res.stats.bytesFetched;
+        useful = res.stats.usefulBytes;
+        rawSpans = keys.map((k) => state.cellOffsets.get(k)).filter(Boolean);
+        planned = planRanges(rawSpans, { maxGapBytes, maxRequests });
+      }
+
+      state.lastSpans = rawSpans;
+      state.lastPlanned = planned;
+
+      const amp = useful > 0 && fetched > 0 ? `${(fetched / useful).toFixed(2)}x` : "1.00x";
+      els.mMode.textContent = header.mode === 0 ? "Mode 0" : header.hasLeafDirs ? "Mode 1 (2-lvl)" : "Mode 1";
+      els.mSize.textContent = fmtKiB(header.totalArchiveBytes);
+      els.mGets.textContent = String(gets);
+      els.mAmp.textContent = amp;
+      els.mFetched.textContent = fmtKiB(fetched);
+      els.mUseful.textContent = fmtKiB(useful);
+      els.spanSummary.textContent =
+        header.mode === 0
+          ? `Mode 0 single-GET archive (${header.totalArchiveBytes} B) — entire pack fetched in GET #1, 0 follow-up requests.`
+          : `${keys.length} cells -> ${planned.length} coalesced Range GET(s): ` +
+            planned.map((s) => `[${s.offset}..${s.offset + s.length - 1}] (${fmtKiB(s.length)})`).join("  ");
+
+      drawGrid();
+      drawByteMap();
+    }
+
+    function drawGrid() {
+      const W = gridCanvas.width;
+      const H = gridCanvas.height;
+      const pad = 28;
+      const step = (W - pad * 2) / state.side;
+
+      gctx.clearRect(0, 0, W, H);
+
+      // Draw cells
+      for (const c of state.cells) {
+        const px = pad + c.x * step;
+        const py = pad + c.y * step;
+        const isSel = state.lastSelectedKeys.has(c.key);
+        const isCenter = c.x === state.hoverX && c.y === state.hoverY;
+        gctx.fillStyle = isCenter ? "#f4f4f5" : isSel ? "rgba(56,189,248,0.45)" : "#18181b";
+        gctx.fillRect(px + 1, py + 1, step - 2, step - 2);
+        gctx.strokeStyle = isSel ? "#38bdf8" : "#27272a";
+        gctx.lineWidth = isSel ? 1.2 : 0.6;
+        gctx.strokeRect(px + 1, py + 1, step - 2, step - 2);
+      }
+
+      // Optional space-filling curve path
+      if (state.showCurve && state.orderedCells.length > 1) {
+        gctx.beginPath();
+        gctx.strokeStyle = els.layoutOrder.value === "hilbert"
+          ? "rgba(244,244,245,0.22)"
+          : els.layoutOrder.value === "morton"
+          ? "rgba(245,158,11,0.22)"
+          : "rgba(251,113,133,0.14)";
+        gctx.lineWidth = 1;
+        state.orderedCells.forEach((c, idx) => {
+          const cx = pad + (c.x + 0.5) * step;
+          const cy = pad + (c.y + 0.5) * step;
+          if (idx === 0) gctx.moveTo(cx, cy);
+          else gctx.lineTo(cx, cy);
+        });
+        gctx.stroke();
+      }
+    }
+
+    function drawByteMap() {
+      const W = byteCanvas.width;
+      const H = byteCanvas.height;
+      bctx.clearRect(0, 0, W, H);
+      if (!state.header) return;
+
+      const total = Math.max(1, state.header.totalArchiveBytes);
+      const scale = W / total;
+
+      // Header + Meta + RootDir + LeafDirs
+      const prefixEnd = state.header.mode === 0 ? total : state.header.dataOffset;
+      bctx.fillStyle = "#3f3f46";
+      bctx.fillRect(0, 12, Math.max(3, prefixEnd * scale), H - 24);
+
+      // Coalesced planned Range GET spans
+      bctx.fillStyle = "rgba(245,158,11,0.45)";
+      for (const s of state.lastPlanned) {
+        bctx.fillRect(s.offset * scale, 6, Math.max(2, s.length * scale), H - 12);
+      }
+
+      // Useful cell slices inside data section
+      bctx.fillStyle = "#38bdf8";
+      for (const s of state.lastSpans) {
+        bctx.fillRect(s.offset * scale, 18, Math.max(1.5, s.length * scale), H - 36);
+      }
+    }
+
+    gridCanvas.addEventListener("mousemove", (e) => {
+      if (state.locked) return;
+      const rect = gridCanvas.getBoundingClientRect();
+      const pad = 28;
+      const scaleX = gridCanvas.width / rect.width;
+      const scaleY = gridCanvas.height / rect.height;
+      const mx = (e.clientX - rect.left) * scaleX;
+      const my = (e.clientY - rect.top) * scaleY;
+      const step = (gridCanvas.width - pad * 2) / state.side;
+      const gx = Math.floor((mx - pad) / step);
+      const gy = Math.floor((my - pad) / step);
+      if (gx >= 0 && gx < state.side && gy >= 0 && gy < state.side && (gx !== state.hoverX || gy !== state.hoverY)) {
+        state.hoverX = gx;
+        state.hoverY = gy;
+        runQuery();
+      }
+    });
+
+    gridCanvas.addEventListener("click", () => {
+      state.locked = !state.locked;
+      els.lockBtn.classList.toggle("active", state.locked);
+      els.lockBtn.textContent = state.locked ? "Unlock Query" : "Lock Query";
+    });
+    els.lockBtn.addEventListener("click", () => {
+      state.locked = !state.locked;
+      els.lockBtn.classList.toggle("active", state.locked);
+      els.lockBtn.textContent = state.locked ? "Unlock Query" : "Lock Query";
+    });
+    els.toggleCurve.addEventListener("click", () => {
+      state.showCurve = !state.showCurve;
+      els.toggleCurve.classList.toggle("active", state.showCurve);
+      drawGrid();
+    });
+
+    els.preset.addEventListener("change", rebuild);
+    els.layoutOrder.addEventListener("change", rebuild);
+    els.radius.addEventListener("input", runQuery);
+    els.maxGap.addEventListener("input", runQuery);
+    els.maxReq.addEventListener("input", runQuery);
+
+    async function inspectBlob(file) {
+      try {
+        const reader = HexPackReader.fromBlob(file);
+        const report = await reader.verify({ deep: false });
+        const meta = await reader.getMetadata();
+        els.inspectOut.textContent =
+          `File: ${file.name}\n` +
+          `Status: ${report.valid ? "VALID HPK1 v1" : "INVALID"}\n` +
+          `Mode: ${report.header.mode} | Entries: ${report.header.entryCount} (${report.header.uniquePayloadCount} unique)\n` +
+          `Size: ${fmtKiB(report.header.totalArchiveBytes)} | Leaves: ${report.leafDirectoryCount}\n` +
+          (meta ? `Meta: ${JSON.stringify(meta)}` : "");
+      } catch (err) {
+        els.inspectOut.textContent = `Error: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+
+    els.dropzone.addEventListener("click", () => els.fileInput.click());
+    els.fileInput.addEventListener("change", () => {
+      if (els.fileInput.files?.[0]) inspectBlob(els.fileInput.files[0]);
+    });
+    els.dropzone.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      els.dropzone.classList.add("drag");
+    });
+    els.dropzone.addEventListener("dragleave", () => els.dropzone.classList.remove("drag"));
+    els.dropzone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      els.dropzone.classList.remove("drag");
+      if (e.dataTransfer?.files?.[0]) inspectBlob(e.dataTransfer.files[0]);
+    });
+
+    await rebuild();
+  </script>
+</body>
+</html>

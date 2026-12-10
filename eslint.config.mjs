@@ -23,6 +23,8 @@ export default tseslint.config(
         performance: "readonly",
         process: "readonly",
         Buffer: "readonly",
+        TextEncoder: "readonly",
+        TextDecoder: "readonly",
       },
     },
   },
