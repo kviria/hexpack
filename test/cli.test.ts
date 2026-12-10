@@ -72,6 +72,66 @@ describe("CLI: hexpack inspect & verify", () => {
         exitCode = (err as { status?: number }).status ?? 1;
       }
       expect(exitCode).toBe(1);
+
+      // diff: identical archive
+      const diffSame = JSON.parse(
+        execFileSync(process.execPath, [CLI_PATH, "diff", m0Path, m0Path, "--content", "--json"], {
+          encoding: "utf8",
+        }),
+      );
+      expect(diffSame.identical).toBe(true);
+      expect(diffSame.keys.added).toBe(0);
+      expect(diffSame.keys.removed).toBe(0);
+      expect(diffSame.keys.common).toBe(2);
+      expect(diffSame.keys.modified).toBe(0);
+      expect(diffSame.keys.unchanged).toBe(2);
+
+      // diff: modified payload + added/removed keys across two archives
+      const m0NextPath = join(dir, "small-next.hpk");
+      const m0Next = await encodePack(
+        [
+          { key: "8928308280fffff", value: enc.encode("sf-updated") }, // modified payload
+          { key: "89283082807ffff", value: enc.encode("oakland") }, // added key
+          // 8928308280bffff removed
+        ],
+        { keyKind: "h3" },
+      );
+      writeFileSync(m0NextPath, m0Next);
+
+      const diffText = execFileSync(
+        process.execPath,
+        [CLI_PATH, "diff", m0Path, m0NextPath, "--content"],
+        { encoding: "utf8" },
+      );
+      expect(diffText).toContain("+1 added, -1 removed, 1 common");
+      expect(diffText).toContain("1 modified, 0 unchanged");
+      expect(diffText).toContain("Verdict:      DIFFERENT");
+
+      const diffJson = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [CLI_PATH, "diff", m0Path, m0NextPath, "--content", "--json"],
+          { encoding: "utf8" },
+        ),
+      );
+      expect(diffJson.identical).toBe(false);
+      expect(diffJson.keys.added).toBe(1);
+      expect(diffJson.keys.removed).toBe(1);
+      expect(diffJson.keys.common).toBe(1);
+      expect(diffJson.keys.modified).toBe(1);
+      expect(diffJson.keys.unchanged).toBe(0);
+      expect(diffJson.keys.sampleAdded).toEqual(["89283082807ffff"]);
+      expect(diffJson.keys.sampleRemoved).toEqual(["8928308280bffff"]);
+      expect(diffJson.keys.sampleModified).toEqual(["8928308280fffff"]);
+
+      // diff: missing second path -> exit code 2
+      let usageExit = 0;
+      try {
+        execFileSync(process.execPath, [CLI_PATH, "diff", m0Path], { encoding: "utf8", stdio: "pipe" });
+      } catch (err) {
+        usageExit = (err as { status?: number }).status ?? 1;
+      }
+      expect(usageExit).toBe(2);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

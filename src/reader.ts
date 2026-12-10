@@ -20,6 +20,7 @@ import {
   type FetchSourceOptions,
   type GetManyResult,
   type GetResult,
+  type HasManyResult,
   type HexPackHeader,
   type HexPackReaderOptions,
   type KeyInput,
@@ -337,14 +338,6 @@ export class HexPackReader {
     signal?: AbortSignal,
   ): Promise<OpenedArchive> {
     const cacheKey = this.openCacheKey();
-    const existing = this.openCache.peek(cacheKey);
-    if (existing !== undefined) {
-      if (this.etag === undefined && existing.etag !== undefined) {
-        this.etag = existing.etag;
-      }
-      meter.cacheHits += 1;
-      return existing;
-    }
 
     let bootHttpRequests = 0;
     let bootBytesFetched = 0;
@@ -601,6 +594,61 @@ export class HexPackReader {
     signal?: AbortSignal,
   ): Promise<Map<string, readonly DirectoryEntry[]>> {
     const resolved = new Map<string, readonly DirectoryEntry[]>();
+    if (leafPointers.length === 0) return resolved;
+
+    // Single leaf pointer: go straight through SharedPromiseCache so cache telemetry counts
+    // strictly one hit or miss and singleflight deduplicates concurrent callers when enabled.
+    if (leafPointers.length === 1) {
+      const ptr = leafPointers[0]!;
+      const cacheKey = this.leafCacheKey(ptr.offset, ptr.length);
+      const absOffset = header.leafDirsOffset + ptr.offset;
+      let leafReqs = 0;
+      let leafBytes = 0;
+      const { value, fromCache } = await this.leafCache.getOrLoad(
+        cacheKey,
+        async (internalSignal) => {
+          const leafMeter: CallMeter = {
+            httpRequests: 0,
+            bytesFetched: 0,
+            usefulBytes: 0,
+            cacheHits: 0,
+            spansRequested: 0,
+          };
+          const raw = await this.fetchRawSpan(
+            absOffset,
+            ptr.length,
+            header.totalArchiveBytes,
+            leafMeter,
+            internalSignal,
+          );
+          const decompressed = await decompressBytes(
+            raw.bytes,
+            header.internalCompression,
+            this.maxDecompressedBytes,
+            this.codecs,
+          );
+          const entries = decodeDirectory(decompressed, {
+            allowLeafPointers: false,
+            leafDirsLength: header.leafDirsLength,
+            dataLength: header.dataLength,
+            payloadCompressionId: header.payloadCompressionId,
+          });
+          leafReqs = leafMeter.httpRequests;
+          leafBytes = leafMeter.bytesFetched;
+          return { value: entries, bytes: Math.max(64, entries.length * 40) };
+        },
+        signal,
+      );
+      if (fromCache) {
+        meter.cacheHits += 1;
+      } else {
+        meter.httpRequests += leafReqs;
+        meter.bytesFetched += leafBytes;
+      }
+      resolved.set(cacheKey, value);
+      return resolved;
+    }
+
     const uncached: Array<{ cacheKey: string; absOffset: number; length: number }> = [];
     const seen = new Set<string>();
 
@@ -644,57 +692,7 @@ export class HexPackReader {
       return entries;
     };
 
-    // Single uncached leaf uses SharedPromiseCache directly (singleflight when enabled).
-    if (uncached.length === 1) {
-      const target = uncached[0]!;
-      let leafReqs = 0;
-      let leafBytes = 0;
-      const { value, fromCache } = await this.leafCache.getOrLoad(
-        target.cacheKey,
-        async (internalSignal) => {
-          const leafMeter: CallMeter = {
-            httpRequests: 0,
-            bytesFetched: 0,
-            usefulBytes: 0,
-            cacheHits: 0,
-            spansRequested: 0,
-          };
-          const raw = await this.fetchRawSpan(
-            target.absOffset,
-            target.length,
-            header.totalArchiveBytes,
-            leafMeter,
-            internalSignal,
-          );
-          const decompressed = await decompressBytes(
-            raw.bytes,
-            header.internalCompression,
-            this.maxDecompressedBytes,
-            this.codecs,
-          );
-          const entries = decodeDirectory(decompressed, {
-            allowLeafPointers: false,
-            leafDirsLength: header.leafDirsLength,
-            dataLength: header.dataLength,
-            payloadCompressionId: header.payloadCompressionId,
-          });
-          leafReqs = leafMeter.httpRequests;
-          leafBytes = leafMeter.bytesFetched;
-          return { value: entries, bytes: Math.max(64, entries.length * 40) };
-        },
-        signal,
-      );
-      if (fromCache) {
-        meter.cacheHits += 1;
-      } else {
-        meter.httpRequests += leafReqs;
-        meter.bytesFetched += leafBytes;
-      }
-      resolved.set(target.cacheKey, value);
-      return resolved;
-    }
-
-    // Multiple uncached leaf directories: separate locally-prefetched vs remote before planRanges().
+    // Multiple leaf pointers: separate locally-prefetched vs remote before planRanges().
     const localTargets: typeof uncached = [];
     const remoteTargets: typeof uncached = [];
     for (const target of uncached) {
@@ -800,6 +798,153 @@ export class HexPackReader {
     }
 
     return out;
+  }
+
+  /**
+   * Test whether a single `uint64` / H3 key exists in the archive without fetching or
+   * decompressing any Data Section payload bytes.
+   */
+  async has(keyInput: KeyInput, options?: ReadCallOptions): Promise<boolean> {
+    const key = parseKey(keyInput);
+    const res = await this.hasMany([key], options);
+    return res.present.get(key) === true;
+  }
+
+  /**
+   * Batch existence check over Root/Leaf directories only (`0` Data Section bytes fetched,
+   * `0` payload decompressions).
+   */
+  async hasMany(
+    keyInputs: Iterable<KeyInput>,
+    options?: ReadCallOptions,
+  ): Promise<HasManyResult> {
+    const startMs = nowMs();
+    const signal = options?.signal;
+    const planOpts = this.mergePlanOptions(options);
+    const meter: CallMeter = {
+      httpRequests: 0,
+      bytesFetched: 0,
+      usefulBytes: 0,
+      cacheHits: 0,
+      spansRequested: 0,
+    };
+
+    const keys: bigint[] = [];
+    const uniqueKeySet = new Set<bigint>();
+    for (const rawKey of keyInputs) {
+      const k = parseKey(rawKey);
+      if (!uniqueKeySet.has(k)) {
+        uniqueKeySet.add(k);
+        keys.push(k);
+      }
+    }
+
+    const opened = await this.ensureOpened(meter, signal);
+    const { header } = opened;
+    const present = new Map<bigint, boolean>();
+
+    if (keys.length === 0) {
+      return { present, stats: finalizeStats(header.mode, meter, startMs) };
+    }
+
+    if (header.mode === MODE_WHOLE) {
+      const wholeMap = opened.wholeMap!;
+      for (const key of keys) {
+        present.set(key, wholeMap.has(key));
+      }
+      return { present, stats: finalizeStats(header.mode, meter, startMs) };
+    }
+
+    const hits = await this.resolveKeysToDataSpans(opened, keys, planOpts, meter, signal);
+    for (const key of keys) {
+      present.set(key, (hits.get(key) ?? null) !== null);
+    }
+    return { present, stats: finalizeStats(header.mode, meter, startMs) };
+  }
+
+  /**
+   * Enumerate all keys in the archive in strictly ascending `uint64` order using Root/Leaf
+   * directories only (`0` Data Section bytes fetched, `0` payload decompressions).
+   */
+  async *keys(options?: ReadCallOptions): AsyncGenerator<bigint, void, void> {
+    const signal = options?.signal;
+    const planOpts = this.mergePlanOptions(options);
+    const meter: CallMeter = {
+      httpRequests: 0,
+      bytesFetched: 0,
+      usefulBytes: 0,
+      cacheHits: 0,
+      spansRequested: 0,
+    };
+
+    const opened = await this.ensureOpened(meter, signal);
+    const { header } = opened;
+
+    if (header.mode === MODE_WHOLE) {
+      for (const key of opened.wholeMap!.keys()) {
+        if (signal?.aborted) {
+          throw signal.reason instanceof Error
+            ? signal.reason
+            : new Error("The operation was aborted");
+        }
+        yield key;
+      }
+      return;
+    }
+
+    const LEAF_BATCH_SIZE = 16;
+    const rootDir = opened.rootDir!;
+    let pendingLeaves: DirectoryEntry[] = [];
+
+    const flushLeaves = async function* (
+      reader: HexPackReader,
+      batch: readonly DirectoryEntry[],
+    ): AsyncGenerator<bigint, void, void> {
+      if (batch.length === 0) return;
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error
+          ? signal.reason
+          : new Error("The operation was aborted");
+      }
+      const leafMap = await reader.resolveLeafDirectories(header, batch, planOpts, meter, signal);
+      for (const ptr of batch) {
+        const cacheKey = reader.leafCacheKey(ptr.offset, ptr.length);
+        const leafEntries = leafMap.get(cacheKey);
+        if (!leafEntries) continue;
+        for (const le of leafEntries) {
+          for (let r = 0; r < le.runLength; r += 1) {
+            yield le.key + BigInt(r);
+          }
+        }
+      }
+    };
+
+    for (const entry of rootDir) {
+      if (entry.runLength === 0) {
+        pendingLeaves.push(entry);
+        if (pendingLeaves.length >= LEAF_BATCH_SIZE) {
+          yield* flushLeaves(this, pendingLeaves);
+          pendingLeaves = [];
+        }
+      } else {
+        if (pendingLeaves.length > 0) {
+          yield* flushLeaves(this, pendingLeaves);
+          pendingLeaves = [];
+        }
+        if (signal?.aborted) {
+          throw signal.reason instanceof Error
+            ? signal.reason
+            : new Error("The operation was aborted");
+        }
+        for (let r = 0; r < entry.runLength; r += 1) {
+          yield entry.key + BigInt(r);
+        }
+      }
+    }
+
+    if (pendingLeaves.length > 0) {
+      yield* flushLeaves(this, pendingLeaves);
+    }
   }
 
   /** Look up a single `uint64` / H3 hex key and return its payload plus read telemetry. */

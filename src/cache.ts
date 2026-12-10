@@ -1,14 +1,21 @@
-import { DEFAULT_CACHE_MAX_BYTES } from "./types.js";
+import { DEFAULT_CACHE_MAX_BYTES, type CacheStats } from "./types.js";
 
 /** Bounded byte-budget LRU cache backed by Map insertion order. */
 export class ByteLruCache<V> {
   private readonly map = new Map<string, { value: V; bytes: number }>();
   private totalBytes = 0;
+  private hitCount = 0;
+  private missCount = 0;
+  private evictionCount = 0;
 
-  constructor(private readonly maxBytes: number) {}
+  constructor(private readonly maxBytesLimit: number) {}
 
   get byteSize(): number {
     return this.totalBytes;
+  }
+
+  get maxBytes(): number {
+    return this.maxBytesLimit;
   }
 
   get size(): number {
@@ -17,28 +24,50 @@ export class ByteLruCache<V> {
 
   get(key: string): V | undefined {
     const entry = this.map.get(key);
-    if (!entry) return undefined;
+    if (!entry) {
+      this.missCount += 1;
+      return undefined;
+    }
+    this.hitCount += 1;
     this.map.delete(key);
     this.map.set(key, entry);
     return entry.value;
   }
 
   set(key: string, value: V, bytes: number): void {
-    if (this.maxBytes <= 0) return;
+    if (this.maxBytesLimit <= 0) return;
     const cost = Math.max(1, bytes);
     const existing = this.map.get(key);
     if (existing) {
       this.map.delete(key);
       this.totalBytes -= existing.bytes;
     }
-    if (cost > this.maxBytes) return;
+    if (cost > this.maxBytesLimit) return;
     this.map.set(key, { value, bytes: cost });
     this.totalBytes += cost;
     for (const [oldestKey, oldest] of this.map) {
-      if (this.totalBytes <= this.maxBytes) break;
+      if (this.totalBytes <= this.maxBytesLimit) break;
       this.map.delete(oldestKey);
       this.totalBytes -= oldest.bytes;
+      this.evictionCount += 1;
     }
+  }
+
+  stats(): CacheStats {
+    return {
+      hits: this.hitCount,
+      misses: this.missCount,
+      evictions: this.evictionCount,
+      entries: this.map.size,
+      byteSize: this.totalBytes,
+      maxBytes: this.maxBytesLimit,
+    };
+  }
+
+  resetStats(): void {
+    this.hitCount = 0;
+    this.missCount = 0;
+    this.evictionCount = 0;
   }
 
   deletePrefix(prefix: string): void {
@@ -71,8 +100,22 @@ export class HexPackCache {
     return this.store.byteSize;
   }
 
+  get maxBytes(): number {
+    return this.store.maxBytes;
+  }
+
   get size(): number {
     return this.store.size;
+  }
+
+  /** Return cumulative hit/miss/eviction counters and current occupancy. */
+  stats(): CacheStats {
+    return this.store.stats();
+  }
+
+  /** Reset cumulative hit/miss/eviction counters without evicting cached entries. */
+  resetStats(): void {
+    this.store.resetStats();
   }
 
   /** Evict all cached entries associated with one archive `cacheKey`. */

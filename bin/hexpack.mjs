@@ -1,13 +1,27 @@
 #!/usr/bin/env node
 import { resolve } from "node:path";
-import { HexPackReader } from "../dist/esm/index.js";
+import { formatKeyHex, HexPackReader } from "../dist/esm/index.js";
 import { fileSource } from "../dist/esm/node.js";
 
+const DIFF_SAMPLE_LIMIT = 10;
+const DIFF_CONTENT_BATCH = 256;
+
 function formatBytes(n) {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(2)} KiB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
-  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+  const abs = Math.abs(n);
+  const sign = n < 0 ? "-" : "";
+  if (abs < 1024) return `${sign}${abs} B`;
+  if (abs < 1024 * 1024) return `${sign}${(abs / 1024).toFixed(2)} KiB`;
+  if (abs < 1024 * 1024 * 1024) return `${sign}${(abs / (1024 * 1024)).toFixed(2)} MiB`;
+  return `${sign}${(abs / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
+
+function bytesEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 function printUsage() {
@@ -16,6 +30,7 @@ function printUsage() {
       "Usage:",
       "  hexpack inspect <file.hpk> [--json]",
       "  hexpack verify  <file.hpk> [--deep] [--json]",
+      "  hexpack diff    <a.hpk> <b.hpk> [--content] [--json]",
       "  hexpack --help",
     ].join("\n"),
   );
@@ -116,6 +131,148 @@ async function cmdVerify(filePath, deep, asJson) {
   }
 }
 
+async function cmdDiff(fileA, fileB, checkContent, asJson) {
+  const openA = await openFileReader(fileA);
+  const openB = await openFileReader(fileB);
+  try {
+    const [headerA, headerB] = await Promise.all([
+      openA.reader.getHeader(),
+      openB.reader.getHeader(),
+    ]);
+
+    const iterA = openA.reader.keys();
+    const iterB = openB.reader.keys();
+    let nextA = await iterA.next();
+    let nextB = await iterB.next();
+
+    let added = 0;
+    let removed = 0;
+    let common = 0;
+    let modified = 0;
+    let unchanged = 0;
+    const sampleAdded = [];
+    const sampleRemoved = [];
+    const sampleModified = [];
+    let commonBatch = [];
+
+    const flushContentBatch = async () => {
+      if (commonBatch.length === 0) return;
+      const [resA, resB] = await Promise.all([
+        openA.reader.getMany(commonBatch),
+        openB.reader.getMany(commonBatch),
+      ]);
+      for (const k of commonBatch) {
+        const valA = resA.values.get(k) ?? null;
+        const valB = resB.values.get(k) ?? null;
+        if (bytesEqual(valA, valB)) {
+          unchanged += 1;
+        } else {
+          modified += 1;
+          if (sampleModified.length < DIFF_SAMPLE_LIMIT) {
+            sampleModified.push(formatKeyHex(k));
+          }
+        }
+      }
+      commonBatch = [];
+    };
+
+    while (!nextA.done || !nextB.done) {
+      if (nextA.done) {
+        added += 1;
+        if (sampleAdded.length < DIFF_SAMPLE_LIMIT) sampleAdded.push(formatKeyHex(nextB.value));
+        nextB = await iterB.next();
+      } else if (nextB.done) {
+        removed += 1;
+        if (sampleRemoved.length < DIFF_SAMPLE_LIMIT) sampleRemoved.push(formatKeyHex(nextA.value));
+        nextA = await iterA.next();
+      } else if (nextA.value < nextB.value) {
+        removed += 1;
+        if (sampleRemoved.length < DIFF_SAMPLE_LIMIT) sampleRemoved.push(formatKeyHex(nextA.value));
+        nextA = await iterA.next();
+      } else if (nextB.value < nextA.value) {
+        added += 1;
+        if (sampleAdded.length < DIFF_SAMPLE_LIMIT) sampleAdded.push(formatKeyHex(nextB.value));
+        nextB = await iterB.next();
+      } else {
+        common += 1;
+        if (checkContent) {
+          commonBatch.push(nextA.value);
+          if (commonBatch.length >= DIFF_CONTENT_BATCH) {
+            await flushContentBatch();
+          }
+        }
+        nextA = await iterA.next();
+        nextB = await iterB.next();
+      }
+    }
+
+    if (checkContent) {
+      await flushContentBatch();
+    }
+
+    const sizeDeltaBytes = headerB.totalArchiveBytes - headerA.totalArchiveBytes;
+    const entryDelta = headerB.entryCount - headerA.entryCount;
+    const identical = added === 0 && removed === 0 && (!checkContent || modified === 0);
+
+    const report = {
+      identical,
+      contentChecked: checkContent,
+      fileA,
+      fileB,
+      header: {
+        modeA: headerA.mode,
+        modeB: headerB.mode,
+        entriesA: headerA.entryCount,
+        entriesB: headerB.entryCount,
+        entryDelta,
+        uniqueA: headerA.uniquePayloadCount,
+        uniqueB: headerB.uniquePayloadCount,
+        bytesA: headerA.totalArchiveBytes,
+        bytesB: headerB.totalArchiveBytes,
+        sizeDeltaBytes,
+        payloadCompressionA: headerA.payloadCompression,
+        payloadCompressionB: headerB.payloadCompression,
+      },
+      keys: {
+        added,
+        removed,
+        common,
+        ...(checkContent ? { modified, unchanged } : {}),
+        sampleAdded,
+        sampleRemoved,
+        ...(checkContent ? { sampleModified } : {}),
+      },
+    };
+
+    if (asJson) {
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+
+    const deltaSign = sizeDeltaBytes > 0 ? "+" : "";
+    const entrySign = entryDelta > 0 ? "+" : "";
+    console.log(`Archive A:    ${fileA} (mode=${headerA.mode}, ${headerA.entryCount.toLocaleString()} entries, ${formatBytes(headerA.totalArchiveBytes)})`);
+    console.log(`Archive B:    ${fileB} (mode=${headerB.mode}, ${headerB.entryCount.toLocaleString()} entries, ${formatBytes(headerB.totalArchiveBytes)})`);
+    console.log(`Delta:        entries ${entrySign}${entryDelta.toLocaleString()}, size ${deltaSign}${formatBytes(sizeDeltaBytes)} (${deltaSign}${sizeDeltaBytes} B)`);
+    console.log(`Keys:         +${added.toLocaleString()} added, -${removed.toLocaleString()} removed, ${common.toLocaleString()} common`);
+    if (checkContent) {
+      console.log(`Payloads:     ${modified.toLocaleString()} modified, ${unchanged.toLocaleString()} unchanged`);
+    }
+    console.log(`Verdict:      ${identical ? "IDENTICAL" : "DIFFERENT"} (${checkContent ? "keys + payloads" : "keys only"})`);
+    if (sampleAdded.length > 0) {
+      console.log(`Added sample:    ${sampleAdded.join(", ")}`);
+    }
+    if (sampleRemoved.length > 0) {
+      console.log(`Removed sample:  ${sampleRemoved.join(", ")}`);
+    }
+    if (checkContent && sampleModified.length > 0) {
+      console.log(`Modified sample: ${sampleModified.join(", ")}`);
+    }
+  } finally {
+    await Promise.all([openA.source.close(), openB.source.close()]);
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2);
   if (args.length === 0 || args.includes("-h") || args.includes("--help")) {
@@ -124,22 +281,36 @@ async function main() {
   }
 
   const command = args[0];
-  const filePath = args.find((a, idx) => idx > 0 && !a.startsWith("-"));
+  const positional = args.filter((a, idx) => idx > 0 && !a.startsWith("-"));
   const asJson = args.includes("--json");
   const deep = args.includes("--deep");
-
-  if (!filePath) {
-    console.error("Error: missing <file.hpk> path.");
-    printUsage();
-    process.exitCode = 2;
-    return;
-  }
+  const checkContent = args.includes("--content");
 
   try {
     if (command === "inspect") {
-      await cmdInspect(filePath, asJson);
+      if (!positional[0]) {
+        console.error("Error: missing <file.hpk> path.");
+        printUsage();
+        process.exitCode = 2;
+        return;
+      }
+      await cmdInspect(positional[0], asJson);
     } else if (command === "verify") {
-      await cmdVerify(filePath, deep, asJson);
+      if (!positional[0]) {
+        console.error("Error: missing <file.hpk> path.");
+        printUsage();
+        process.exitCode = 2;
+        return;
+      }
+      await cmdVerify(positional[0], deep, asJson);
+    } else if (command === "diff") {
+      if (!positional[0] || !positional[1]) {
+        console.error("Error: diff requires two archive paths: hexpack diff <a.hpk> <b.hpk>.");
+        printUsage();
+        process.exitCode = 2;
+        return;
+      }
+      await cmdDiff(positional[0], positional[1], checkContent, asJson);
     } else {
       console.error(`Error: unknown command "${command}".`);
       printUsage();
