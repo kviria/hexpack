@@ -70,6 +70,12 @@ export interface PackEntryInput {
   readonly value: Uint8Array;
   /** Optional `[lat, lng]` coordinates in degrees for 2D Hilbert physical clustering. */
   readonly coord?: readonly [lat: number, lng: number] | undefined;
+  /**
+   * When `true` and `options.payloadCompression !== "none"`, `value` is treated as already
+   * compressed with `payloadCompression` and written directly into Mode 1's Data Section without
+   * re-compression. Entries using `precompressed: true` automatically encode as Mode 1 (`INDEXED`).
+   */
+  readonly precompressed?: boolean | undefined;
 }
 
 export interface CompressionCodec {
@@ -155,6 +161,20 @@ export interface GetResult {
 export interface GetManyResult {
   readonly values: Map<bigint, Uint8Array | null>;
   readonly stats: ReadStats;
+}
+
+export interface HasManyResult {
+  readonly present: Map<bigint, boolean>;
+  readonly stats: ReadStats;
+}
+
+export interface CacheStats {
+  readonly hits: number;
+  readonly misses: number;
+  readonly evictions: number;
+  readonly entries: number;
+  readonly byteSize: number;
+  readonly maxBytes: number;
 }
 
 export interface StreamEntry {

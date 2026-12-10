@@ -1,6 +1,16 @@
 import { open, type FileHandle } from "node:fs/promises";
+import { encodePackSections, type EncodedPackSections } from "./encoder.js";
 import { HexPackError } from "./errors.js";
-import type { ByteRangeReadOptions, ByteRangeResponse, ByteSource } from "./types.js";
+import type {
+  ByteRangeReadOptions,
+  ByteRangeResponse,
+  ByteSource,
+  EncodeOptions,
+  HexPackHeader,
+  PackEntryInput,
+} from "./types.js";
+
+const WRITE_STAGE_BYTES = 1024 * 1024; // 1 MiB reusable write buffer
 
 export interface ClosableByteSource extends ByteSource {
   close(): Promise<void>;
@@ -107,4 +117,97 @@ export function fileSource(
       }
     },
   };
+}
+
+async function writeAll(
+  handle: FileHandle,
+  buffer: Uint8Array,
+  length: number,
+  fileOffset: number,
+): Promise<number> {
+  let written = 0;
+  while (written < length) {
+    const res = await handle.write(buffer, written, length - written, fileOffset + written);
+    if (res.bytesWritten === 0) {
+      throw new HexPackError("INVALID_PACK", "Short write (0 bytes written) while writing archive");
+    }
+    written += res.bytesWritten;
+  }
+  return fileOffset + written;
+}
+
+async function writeSectionsToHandle(
+  handle: FileHandle,
+  sections: EncodedPackSections,
+): Promise<void> {
+  const stage = new Uint8Array(Math.min(WRITE_STAGE_BYTES, Math.max(4096, sections.totalArchiveBytes)));
+  let stageLen = 0;
+  let fileOffset = 0;
+
+  const flush = async (): Promise<void> => {
+    if (stageLen === 0) return;
+    fileOffset = await writeAll(handle, stage, stageLen, fileOffset);
+    stageLen = 0;
+  };
+
+  const pushChunk = async (chunk: Uint8Array): Promise<void> => {
+    if (chunk.byteLength === 0) return;
+    if (chunk.byteLength >= stage.byteLength) {
+      await flush();
+      fileOffset = await writeAll(handle, chunk, chunk.byteLength, fileOffset);
+      return;
+    }
+    if (stageLen + chunk.byteLength > stage.byteLength) {
+      await flush();
+    }
+    stage.set(chunk, stageLen);
+    stageLen += chunk.byteLength;
+  };
+
+  await pushChunk(sections.headerBytes);
+  await pushChunk(sections.metadataBytes);
+  await pushChunk(sections.rootDirBytes);
+  await pushChunk(sections.leafDirsBytes);
+  for (const blob of sections.dataBlobs) {
+    await pushChunk(blob);
+  }
+  await flush();
+}
+
+/**
+ * Encode and stream an `HPK1` v1 archive directly into an already-open writable `FileHandle`
+ * without allocating a contiguous full-archive buffer in memory.
+ *
+ * Returns the canonical decoded `HexPackHeader` describing the written archive.
+ */
+export async function writePackHandle(
+  handle: FileHandle,
+  entries: Iterable<PackEntryInput> | AsyncIterable<PackEntryInput>,
+  options?: EncodeOptions,
+): Promise<HexPackHeader> {
+  const sections = await encodePackSections(entries, options);
+  await writeSectionsToHandle(handle, sections);
+  return sections.header;
+}
+
+/**
+ * Encode and stream an `HPK1` v1 archive directly to a local file path without allocating a
+ * contiguous full-archive buffer in memory (uses a bounded `1 MiB` write staging buffer).
+ *
+ * Input validation and encoding run before the target file is opened so invalid inputs never
+ * truncate an existing archive. Returns the canonical `HexPackHeader` of the written file.
+ */
+export async function writePackFile(
+  filePath: string | URL,
+  entries: Iterable<PackEntryInput> | AsyncIterable<PackEntryInput>,
+  options?: EncodeOptions,
+): Promise<HexPackHeader> {
+  const sections = await encodePackSections(entries, options);
+  const handle = await open(filePath, "w");
+  try {
+    await writeSectionsToHandle(handle, sections);
+  } finally {
+    await handle.close();
+  }
+  return sections.header;
 }

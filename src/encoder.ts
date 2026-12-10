@@ -2,7 +2,7 @@ import { compressBytes, compressionNameToId } from "./compression.js";
 import { crc32 } from "./crc32.js";
 import { encodeDirectory, encodeWholeBody, type WholeBodyEntry } from "./directory.js";
 import { HexPackError } from "./errors.js";
-import { encodeHeader, resolveKeyKindId } from "./header.js";
+import { decodeHeader, encodeHeader, resolveKeyKindId } from "./header.js";
 import { latLngToHilbert } from "./hilbert.js";
 import { parseKey } from "./keys.js";
 import {
@@ -18,11 +18,13 @@ import {
   MODE_WHOLE,
   type DirectoryEntry,
   type EncodeOptions,
+  type HexPackHeader,
   type PackEntryInput,
 } from "./types.js";
 
 const TEXT_ENCODER = new TextEncoder();
 const COMPRESS_BATCH_SIZE = 32;
+const EMPTY_BYTES = new Uint8Array(0);
 
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (a.byteLength !== b.byteLength) return false;
@@ -63,19 +65,53 @@ interface NormalizedEntry {
   readonly key: bigint;
   readonly value: Uint8Array;
   readonly hilbert: number | null;
+  readonly precompressed: boolean;
 }
 
 /**
- * Encode an iterable of `(key, value, coord?)` entries into a spec-compliant `HPK1` v1 binary archive.
- *
- * - Automatically selects **Mode 0 (WHOLE)** when total archive bytes `<= wholePackMaxBytes` (1-GET reads),
- *   or **Mode 1 (INDEXED)** with optional 2D Hilbert physical clustering, content deduplication,
- *   run-length directory coalescing, and automatic 1-level vs 2-level Root/Leaf directory splitting.
+ * Internal section breakdown emitted by `encodePackSections` so both in-memory `encodePack`
+ * (single allocation) and Node.js `writePackFile` (streaming writes) avoid extra full-archive copies.
  */
-export async function encodePack(
-  entries: Iterable<PackEntryInput>,
+export interface EncodedPackSections {
+  readonly header: HexPackHeader;
+  readonly headerBytes: Uint8Array;
+  readonly metadataBytes: Uint8Array;
+  readonly rootDirBytes: Uint8Array;
+  readonly leafDirsBytes: Uint8Array;
+  readonly dataBlobs: readonly Uint8Array[];
+  readonly totalArchiveBytes: number;
+}
+
+function isSyncIterable<T>(
+  input: Iterable<T> | AsyncIterable<T>,
+): input is Iterable<T> {
+  return (
+    input !== null &&
+    typeof input === "object" &&
+    Symbol.iterator in input &&
+    typeof (input as Iterable<T>)[Symbol.iterator] === "function"
+  );
+}
+
+function isAsyncIterable<T>(
+  input: Iterable<T> | AsyncIterable<T>,
+): input is AsyncIterable<T> {
+  return (
+    input !== null &&
+    typeof input === "object" &&
+    Symbol.asyncIterator in input &&
+    typeof (input as AsyncIterable<T>)[Symbol.asyncIterator] === "function"
+  );
+}
+
+/**
+ * Encode an iterable or async iterable of `(key, value, coord?, precompressed?)` entries into
+ * discrete `HPK1` v1 binary sections without concatenating the Data Section in memory.
+ */
+export async function encodePackSections(
+  entries: Iterable<PackEntryInput> | AsyncIterable<PackEntryInput>,
   options?: EncodeOptions,
-): Promise<Uint8Array> {
+): Promise<EncodedPackSections> {
   const wholePackMaxBytes = options?.wholePackMaxBytes ?? DEFAULT_WHOLE_PACK_MAX_BYTES;
   const rootDirBudgetBytes = options?.rootDirBudgetBytes ?? DEFAULT_ROOT_DIR_BUDGET_BYTES;
   const leafTargetEntries = options?.leafTargetEntries ?? DEFAULT_LEAF_TARGET_ENTRIES;
@@ -98,30 +134,66 @@ export async function encodePack(
   const internalCompressionId = compressionNameToId(internalCompression);
   const payloadCompressionId = compressionNameToId(payloadCompression);
   const keyKind = resolveKeyKindId(options?.keyKind);
+  const validateGzipMagic = payloadCompression === "gzip" && codecs?.gzip === undefined;
 
-  // Normalize & sort entries strictly ascending by canonical uint64 key.
+  // Normalize & validate entries (sync fast path for Iterable, async path for AsyncIterable).
   const normalized: NormalizedEntry[] = [];
   let allHaveCoords = true;
-  for (const item of entries) {
+  let hasPrecompressed = false;
+
+  const ingestItem = (item: PackEntryInput): void => {
     const key = parseKey(item.key);
     if (!(item.value instanceof Uint8Array)) {
       throw new HexPackError("INVALID_ARGUMENT", "Entry value must be a Uint8Array");
     }
+    const precompressed = item.precompressed === true;
+    if (precompressed && payloadCompression !== "none") {
+      if (item.value.byteLength === 0) {
+        throw new HexPackError(
+          "INVALID_ARGUMENT",
+          `Precompressed payload for key 0x${key.toString(16)} cannot be empty when payloadCompression is "${payloadCompression}"`,
+        );
+      }
+      if (
+        validateGzipMagic &&
+        (item.value.byteLength < 18 || item.value[0] !== 0x1f || item.value[1] !== 0x8b)
+      ) {
+        throw new HexPackError(
+          "INVALID_ARGUMENT",
+          `Precompressed gzip payload for key 0x${key.toString(16)} is not a valid RFC 1952 gzip stream`,
+        );
+      }
+      hasPrecompressed = true;
+    }
+
     let hilbert: number | null = null;
     if (item.coord !== undefined) {
       hilbert = latLngToHilbert(item.coord[0], item.coord[1], hilbertOrder);
     } else {
       allHaveCoords = false;
     }
-    normalized.push({ key, value: item.value, hilbert });
+    normalized.push({ key, value: item.value, hilbert, precompressed });
+  };
+
+  if (isSyncIterable(entries)) {
+    for (const item of entries) {
+      ingestItem(item);
+    }
+  } else if (isAsyncIterable(entries)) {
+    for await (const item of entries) {
+      ingestItem(item);
+    }
+  } else {
+    throw new HexPackError("INVALID_ARGUMENT", "entries must be an Iterable or AsyncIterable");
   }
 
-  if (normalized.length === 0) {
+  const entryCount = normalized.length;
+  if (entryCount === 0) {
     allHaveCoords = false;
   }
 
   normalized.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-  for (let i = 1; i < normalized.length; i += 1) {
+  for (let i = 1; i < entryCount; i += 1) {
     if (normalized[i]!.key === normalized[i - 1]!.key) {
       throw new HexPackError(
         "INVALID_ARGUMENT",
@@ -131,7 +203,7 @@ export async function encodePack(
   }
 
   // Optional Metadata section (compressed with internalCompression).
-  let metadataBytes: Uint8Array = new Uint8Array(0);
+  let metadataBytes: Uint8Array = EMPTY_BYTES;
   if (options?.metadata !== undefined) {
     let rawMeta: Uint8Array;
     if (options.metadata instanceof Uint8Array) {
@@ -152,7 +224,7 @@ export async function encodePack(
   const metadataCrc32 = metadataBytes.byteLength > 0 ? crc32(metadataBytes) : 0;
 
   // Empty archive is always encoded as Mode 0.
-  if (normalized.length === 0) {
+  if (entryCount === 0) {
     const rawWhole = encodeWholeBody([], [], null);
     const wholeCompressed = await compressBytes(rawWhole, internalCompression, codecs);
     const rootDirOffset = HEADER_BYTES + metadataBytes.byteLength;
@@ -177,24 +249,46 @@ export async function encodePack(
       rootDirCrc32: crc32(wholeCompressed),
       metadataCrc32,
     });
-    return concatSegments([headerBytes, metadataBytes, wholeCompressed]);
+    return {
+      header: decodeHeader(headerBytes),
+      headerBytes,
+      metadataBytes,
+      rootDirBytes: wholeCompressed,
+      leafDirsBytes: EMPTY_BYTES,
+      dataBlobs: [],
+      totalArchiveBytes,
+    };
   }
 
   // Content deduplication (exact byte equality after fast dual-FNV bucket lookup).
-  const uniqueValues: Uint8Array[] = [];
-  const entryToUnique = new Array<number>(normalized.length);
+  // Separate precompressed vs raw buckets when payloadCompression !== "none".
+  const uniqueValues: Array<Uint8Array | undefined> = [];
+  const uniquePrecompressedFlags: number[] = [];
+  const entryToUnique = new Uint32Array(entryCount);
+  const sortedKeys = new Array<bigint>(entryCount);
+  const sortedHilberts = allHaveCoords ? new Float64Array(entryCount) : null;
   let rawUniqueTotalBytes = 0;
 
   if (deduplicate) {
     const buckets = new Map<string, number[]>();
-    for (let i = 0; i < normalized.length; i += 1) {
-      const val = normalized[i]!.value;
-      const hashKey = payloadHashKey(val);
+    for (let i = 0; i < entryCount; i += 1) {
+      const entry = normalized[i]!;
+      sortedKeys[i] = entry.key;
+      if (sortedHilberts !== null) sortedHilberts[i] = entry.hilbert!;
+      const val = entry.value;
+      const preFlag = entry.precompressed && payloadCompression !== "none" ? 1 : 0;
+      const hashKey =
+        payloadCompression === "none"
+          ? payloadHashKey(val)
+          : `${preFlag}:${payloadHashKey(val)}`;
       const bucket = buckets.get(hashKey);
       let foundIdx = -1;
       if (bucket) {
         for (const candidateIdx of bucket) {
-          if (bytesEqual(uniqueValues[candidateIdx]!, val)) {
+          if (
+            uniquePrecompressedFlags[candidateIdx] === preFlag &&
+            bytesEqual(uniqueValues[candidateIdx]!, val)
+          ) {
             foundIdx = candidateIdx;
             break;
           }
@@ -205,6 +299,7 @@ export async function encodePack(
       } else {
         const idx = uniqueValues.length;
         uniqueValues.push(val);
+        uniquePrecompressedFlags.push(preFlag);
         rawUniqueTotalBytes += val.byteLength;
         entryToUnique[i] = idx;
         if (bucket) bucket.push(idx);
@@ -212,30 +307,40 @@ export async function encodePack(
       }
     }
   } else {
-    for (let i = 0; i < normalized.length; i += 1) {
-      const val = normalized[i]!.value;
-      uniqueValues.push(val);
-      rawUniqueTotalBytes += val.byteLength;
+    for (let i = 0; i < entryCount; i += 1) {
+      const entry = normalized[i]!;
+      sortedKeys[i] = entry.key;
+      if (sortedHilberts !== null) sortedHilberts[i] = entry.hilbert!;
+      const preFlag = entry.precompressed && payloadCompression !== "none" ? 1 : 0;
+      uniqueValues.push(entry.value);
+      uniquePrecompressedFlags.push(preFlag);
+      rawUniqueTotalBytes += entry.value.byteLength;
       entryToUnique[i] = i;
     }
   }
 
-  const actuallyDeduplicated = deduplicate && uniqueValues.length < normalized.length;
+  // Release normalized entry wrapper array now that keys, hilberts, and uniqueValues are populated.
+  normalized.length = 0;
 
-  // Attempt Mode 0 (WHOLE) if total size could plausibly fit within wholePackMaxBytes.
-  const rawMode0Estimate = rawUniqueTotalBytes + normalized.length * 10;
+  const uniqueCount = uniqueValues.length;
+  const actuallyDeduplicated = deduplicate && uniqueCount < entryCount;
+
+  // Attempt Mode 0 (WHOLE) if no precompressed Mode-1 blobs are present and size could fit.
+  const canTryMode0 = wholePackMaxBytes > 0 && !(hasPrecompressed && payloadCompression !== "none");
+  const rawMode0Estimate = rawUniqueTotalBytes + entryCount * 10;
   if (
-    wholePackMaxBytes > 0 &&
+    canTryMode0 &&
     rawMode0Estimate <= Math.max(wholePackMaxBytes * 16, 4 * 1024 * 1024)
   ) {
-    const wholeEntries: WholeBodyEntry[] = normalized.map((e) => ({
-      key: e.key,
-      value: e.value,
+    const wholeEntries: WholeBodyEntry[] = sortedKeys.map((key, i) => ({
+      key,
+      value: uniqueValues[entryToUnique[i]!]!,
     }));
+    const uniqueSolid = uniqueValues as Uint8Array[];
     const rawWhole = encodeWholeBody(
       wholeEntries,
-      uniqueValues,
-      actuallyDeduplicated ? entryToUnique : null,
+      uniqueSolid,
+      actuallyDeduplicated ? Array.from(entryToUnique) : null,
     );
     const wholeCompressed = await compressBytes(rawWhole, internalCompression, codecs);
     const rootDirOffset = HEADER_BYTES + metadataBytes.byteLength;
@@ -249,8 +354,8 @@ export async function encodePack(
         internalCompressionId,
         payloadCompressionId: 0,
         keyKind,
-        entryCount: normalized.length,
-        uniquePayloadCount: uniqueValues.length,
+        entryCount,
+        uniquePayloadCount: uniqueCount,
         metadataOffset,
         metadataLength: metadataBytes.byteLength,
         rootDirOffset,
@@ -263,24 +368,32 @@ export async function encodePack(
         rootDirCrc32: crc32(wholeCompressed),
         metadataCrc32,
       });
-      return concatSegments([headerBytes, metadataBytes, wholeCompressed]);
+      return {
+        header: decodeHeader(headerBytes),
+        headerBytes,
+        metadataBytes,
+        rootDirBytes: wholeCompressed,
+        leafDirsBytes: EMPTY_BYTES,
+        dataBlobs: [],
+        totalArchiveBytes,
+      };
     }
   }
 
   // Mode 1 (INDEXED): determine physical placement order of unique payloads.
-  const uniqueOrder = Array.from({ length: uniqueValues.length }, (_, idx) => idx);
-  if (allHaveCoords) {
-    const minHilbert = new Float64Array(uniqueValues.length);
+  const uniqueOrder = Array.from({ length: uniqueCount }, (_, idx) => idx);
+  if (sortedHilberts !== null) {
+    const minHilbert = new Float64Array(uniqueCount);
     minHilbert.fill(Infinity);
-    const firstKey = new Array<bigint>(uniqueValues.length);
-    for (let i = 0; i < normalized.length; i += 1) {
+    const firstKey = new Array<bigint>(uniqueCount);
+    for (let i = 0; i < entryCount; i += 1) {
       const u = entryToUnique[i]!;
-      const h = normalized[i]!.hilbert!;
+      const h = sortedHilberts[i]!;
       if (h < minHilbert[u]!) {
         minHilbert[u] = h;
       }
       if (firstKey[u] === undefined) {
-        firstKey[u] = normalized[i]!.key;
+        firstKey[u] = sortedKeys[i]!;
       }
     }
     uniqueOrder.sort((a, b) => {
@@ -290,36 +403,43 @@ export async function encodePack(
     });
   }
 
-  // Compress unique payloads in bounded batches and assign physical offsets in Data Section.
+  // Compress unique payloads in bounded batches (passing through precompressed blobs directly)
+  // and release raw references as each batch completes.
   const compressedBlobs = new Array<Uint8Array>(uniqueOrder.length);
-  const uniquePhysicalOffset = new Float64Array(uniqueValues.length);
-  const uniquePhysicalLength = new Uint32Array(uniqueValues.length);
+  const uniquePhysicalOffset = new Float64Array(uniqueCount);
+  const uniquePhysicalLength = new Uint32Array(uniqueCount);
 
   for (let start = 0; start < uniqueOrder.length; start += COMPRESS_BATCH_SIZE) {
     const end = Math.min(uniqueOrder.length, start + COMPRESS_BATCH_SIZE);
     const batch = uniqueOrder.slice(start, end);
     const compressed = await Promise.all(
-      batch.map((uIdx) => compressBytes(uniqueValues[uIdx]!, payloadCompression, codecs)),
+      batch.map((uIdx) => {
+        const raw = uniqueValues[uIdx]!;
+        uniqueValues[uIdx] = undefined;
+        if (uniquePrecompressedFlags[uIdx] === 1 || payloadCompression === "none") {
+          return Promise.resolve(raw);
+        }
+        return compressBytes(raw, payloadCompression, codecs);
+      }),
     );
     for (let j = 0; j < compressed.length; j += 1) {
       compressedBlobs[start + j] = compressed[j]!;
     }
   }
 
-  let dataCursor = 0;
+  let dataLength = 0;
   for (let pos = 0; pos < uniqueOrder.length; pos += 1) {
     const uIdx = uniqueOrder[pos]!;
     const blob = compressedBlobs[pos]!;
-    uniquePhysicalOffset[uIdx] = dataCursor;
+    uniquePhysicalOffset[uIdx] = dataLength;
     uniquePhysicalLength[uIdx] = blob.byteLength;
-    dataCursor += blob.byteLength;
+    dataLength += blob.byteLength;
   }
-  const dataBytes = concatSegments(compressedBlobs);
 
   // Build key-sorted Mode 1 directory entries with consecutive-key RLE coalescing.
   const dirEntries: Array<{ key: bigint; offset: number; length: number; runLength: number }> = [];
-  for (let i = 0; i < normalized.length; i += 1) {
-    const key = normalized[i]!.key;
+  for (let i = 0; i < entryCount; i += 1) {
+    const key = sortedKeys[i]!;
     const uIdx = entryToUnique[i]!;
     const offset = uniquePhysicalOffset[uIdx]!;
     const length = uniquePhysicalLength[uIdx]!;
@@ -338,7 +458,7 @@ export async function encodePack(
 
   // Encode 1-level Root Directory first; automatically promote to 2-level Root + Leaf if > budget.
   let rootDirBytes = await compressBytes(encodeDirectory(dirEntries), internalCompression, codecs);
-  let leafDirsBytes: Uint8Array = new Uint8Array(0);
+  let leafDirsBytes: Uint8Array = EMPTY_BYTES;
   let hasLeafDirs = false;
 
   if (rootDirBytes.byteLength > rootDirBudgetBytes && dirEntries.length > 2) {
@@ -399,11 +519,9 @@ export async function encodePack(
   const rootDirOffset = HEADER_BYTES + metadataBytes.byteLength;
   const leafDirsOffset = hasLeafDirs ? rootDirOffset + rootDirBytes.byteLength : 0;
   const dataOffset =
-    dataBytes.byteLength > 0
-      ? rootDirOffset + rootDirBytes.byteLength + leafDirsBytes.byteLength
-      : 0;
+    dataLength > 0 ? rootDirOffset + rootDirBytes.byteLength + leafDirsBytes.byteLength : 0;
   const totalArchiveBytes =
-    rootDirOffset + rootDirBytes.byteLength + leafDirsBytes.byteLength + dataBytes.byteLength;
+    rootDirOffset + rootDirBytes.byteLength + leafDirsBytes.byteLength + dataLength;
 
   const headerBytes = encodeHeader({
     mode: MODE_INDEXED,
@@ -411,8 +529,8 @@ export async function encodePack(
     internalCompressionId,
     payloadCompressionId,
     keyKind,
-    entryCount: normalized.length,
-    uniquePayloadCount: uniqueValues.length,
+    entryCount,
+    uniquePayloadCount: uniqueCount,
     metadataOffset,
     metadataLength: metadataBytes.byteLength,
     rootDirOffset,
@@ -420,11 +538,52 @@ export async function encodePack(
     leafDirsOffset,
     leafDirsLength: leafDirsBytes.byteLength,
     dataOffset,
-    dataLength: dataBytes.byteLength,
+    dataLength,
     totalArchiveBytes,
     rootDirCrc32: crc32(rootDirBytes),
     metadataCrc32,
   });
 
-  return concatSegments([headerBytes, metadataBytes, rootDirBytes, leafDirsBytes, dataBytes]);
+  return {
+    header: decodeHeader(headerBytes),
+    headerBytes,
+    metadataBytes,
+    rootDirBytes,
+    leafDirsBytes,
+    dataBlobs: compressedBlobs,
+    totalArchiveBytes,
+  };
+}
+
+/**
+ * Encode an iterable or async iterable of `(key, value, coord?, precompressed?)` entries into a
+ * spec-compliant `HPK1` v1 binary archive in a single contiguous output allocation.
+ *
+ * - Automatically selects **Mode 0 (WHOLE)** when total archive bytes `<= wholePackMaxBytes` (1-GET reads),
+ *   or **Mode 1 (INDEXED)** with optional 2D Hilbert physical clustering, content deduplication,
+ *   precompressed payload passthrough, run-length directory coalescing, and automatic 1-level vs 2-level
+ *   Root/Leaf directory splitting.
+ */
+export async function encodePack(
+  entries: Iterable<PackEntryInput> | AsyncIterable<PackEntryInput>,
+  options?: EncodeOptions,
+): Promise<Uint8Array> {
+  const sections = await encodePackSections(entries, options);
+  const out = new Uint8Array(sections.totalArchiveBytes);
+  let pos = 0;
+
+  const append = (chunk: Uint8Array): void => {
+    if (chunk.byteLength === 0) return;
+    out.set(chunk, pos);
+    pos += chunk.byteLength;
+  };
+
+  append(sections.headerBytes);
+  append(sections.metadataBytes);
+  append(sections.rootDirBytes);
+  append(sections.leafDirsBytes);
+  for (const blob of sections.dataBlobs) {
+    append(blob);
+  }
+  return out;
 }
