@@ -1,0 +1,89 @@
+{
+  "name": "@kviria/hexpack",
+  "version": "0.1.0",
+  "description": "Zero-dependency single-file binary archive and HTTP Range reader for uint64/H3 spatial key-value lookups in TypeScript",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "keywords": [
+    "hexpack",
+    "h3",
+    "spatial-index",
+    "hilbert-curve",
+    "http-range",
+    "cloud-native-geo",
+    "binary-format",
+    "archive",
+    "serverless",
+    "geospatial",
+    "typescript"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Kviria/hexpack.git"
+  },
+  "homepage": "https://github.com/Kviria/hexpack#readme",
+  "bugs": {
+    "url": "https://github.com/Kviria/hexpack/issues"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "hexpack": "./bin/hexpack.mjs"
+  },
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    },
+    "./node": {
+      "import": {
+        "types": "./dist/esm/node.d.ts",
+        "default": "./dist/esm/node.js"
+      },
+      "require": {
+        "types": "./dist/cjs/node.d.ts",
+        "default": "./dist/cjs/node.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "bin",
+    "SPEC.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node scripts/clean-dist.mjs && tsc -p tsconfig.esm.json && tsc -p tsconfig.cjs.json && node scripts/emit-pkg-types.mjs",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "bench": "npm run build && node bench/run.mjs",
+    "demo": "npm run build && node demo/serve.mjs",
+    "check": "npm run typecheck && npm run lint && npm test && npm run build",
+    "prepublishOnly": "npm run check"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^22.20.5",
+    "eslint": "^10.14.0",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.72.1",
+    "vitest": "^5.1.0"
+  }
+}
