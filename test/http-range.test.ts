@@ -3,7 +3,10 @@ import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   encodePack,
+  fetchSource,
   HexPackReader,
+  InvalidPackError,
+  NetworkError,
   StalePackError,
   type PackEntryInput,
 } from "../src/index.js";
@@ -332,5 +335,72 @@ describe("Real HTTP Range integration (RFC 9110)", () => {
     expect(state.requestCount).toBe(1);
 
     state.delayMs = 0;
+  });
+
+  it("aborts underlying fetch when ALL concurrent singleflight waiters abort, and covers 404/500/bad-206/etag-ignore", async () => {
+    // 1. When ALL callers sharing an in-flight GET #1 abort, the underlying fetch signal aborts too.
+    let underlyingAborted = false;
+    const abortingFetch: typeof globalThis.fetch = (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          underlyingAborted = true;
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+
+    const slowReader = HexPackReader.fromUrl("http://abort.test/pack.hpk", { fetch: abortingFetch });
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const p1 = slowReader.get(1n, { signal: c1.signal });
+    const p2 = slowReader.get(2n, { signal: c2.signal });
+
+    c1.abort();
+    await expect(p1).rejects.toThrow(/abort/i);
+    expect(underlyingAborted).toBe(false); // Caller 2 is still waiting!
+
+    c2.abort();
+    await expect(p2).rejects.toThrow(/abort/i);
+    expect(underlyingAborted).toBe(true); // Last waiter aborted -> underlying fetch cancelled!
+
+    // 2. HTTP 404 -> NetworkError(404)
+    const missingReader = HexPackReader.fromUrl(`${baseUrl}/does-not-exist.hpk`);
+    await expect(missingReader.get(1n)).rejects.toMatchObject({
+      name: "NetworkError",
+      status: 404,
+    });
+
+    // 3. HTTP 500 -> NetworkError(500)
+    const err500Src = fetchSource("http://err.test/fail.hpk", {
+      fetch: async () => new Response("boom", { status: 500 }),
+    });
+    await expect(err500Src.read(0, 96)).rejects.toMatchObject({
+      name: "NetworkError",
+      status: 500,
+    });
+
+    // 4. HTTP 206 with mismatched Content-Range start -> InvalidPackError
+    const wrongStartSrc = fetchSource("http://err.test/bad-range.hpk", {
+      fetch: async () =>
+        new Response(new Uint8Array(10), {
+          status: 206,
+          headers: { "Content-Range": "bytes 50-59/1000" },
+        }),
+    });
+    await expect(wrongStartSrc.read(0, 10)).rejects.toThrow(InvalidPackError);
+
+    // 5. etagValidation: "ignore" tolerates ETag changes on same-layout archive without throwing
+    const copyV1 = mode1Bytes.slice();
+    state.files.set("/ignore-etag.hpk", { bytes: mode1Bytes, etag: '"ig-v1"' });
+    const ignoreReader = HexPackReader.fromUrl(`${baseUrl}/ignore-etag.hpk`, {
+      prefetchBytes: 16 * 1024,
+      etagValidation: "ignore",
+    });
+    await ignoreReader.getHeader();
+    state.files.set("/ignore-etag.hpk", { bytes: copyV1, etag: '"ig-v2"' });
+    const okRes = await ignoreReader.get(0x892830828000000n + BigInt(380 * 97));
+    expect(okRes.value?.byteLength).toBe(600);
+    expect(NetworkError).toBeDefined();
   });
 });

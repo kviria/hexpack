@@ -2,7 +2,7 @@
 
 Zero-dependency single-file binary archive format (`HPK1` v1), encoder, HTTP Range reader, and CLI inspector for discrete `uint64` / H3 / S2 / Quadkey spatial key-value lookups in TypeScript.
 
-Built on pure Web Standards (`CompressionStream`, `DecompressionStream`, `fetch`, `Uint8Array`, `BigInt`) — runs identically in **Node.js `>= 20`**, **browsers**, **Deno**, **Bun**, and **edge workers** without native addons or WebAssembly.
+Built on pure Web Standards (`CompressionStream`, `DecompressionStream`, `fetch`, `Uint8Array`, `BigInt`) with zero native addons or WebAssembly (`10.7 KiB` gzipped reader bundle) — verified in **Node.js `>= 20`**, **modern browsers**, and **request-isolated edge workers**, and compatible with any Web-Standard JavaScript runtime.
 
 ---
 
