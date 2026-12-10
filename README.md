@@ -2,7 +2,7 @@
 
 Zero-dependency single-file binary archive format (`HPK1` v1), encoder, HTTP Range reader, and CLI inspector for discrete `uint64` / H3 / S2 / Quadkey spatial key-value lookups in TypeScript.
 
-Built on pure Web Standards (`CompressionStream`, `DecompressionStream`, `fetch`, `Uint8Array`, `BigInt`) with zero native addons or WebAssembly (`10.7 KiB` gzipped reader bundle) — verified in **Node.js `>= 20`**, **modern browsers**, and **request-isolated edge workers**, and compatible with any Web-Standard JavaScript runtime.
+Built on pure Web Standards (`CompressionStream`, `DecompressionStream`, `fetch`, `Uint8Array`, `BigInt`) with zero native addons or WebAssembly (`11.0 KiB` minified+gzipped reader bundle) — verified in **Node.js `>= 20`**, **modern browsers**, and **request-isolated edge workers**, and compatible with any Web-Standard JavaScript runtime.
 
 ---
 
@@ -26,14 +26,14 @@ Mode 0 — WHOLE (archive <= 128 KiB -> 1 cold HTTP GET)
 ┌──────────────┬──────────────┬────────────────────────────────────────┐
 │ 96B Header   │ Metadata     │ Single Compressed Whole Body           │
 └──────────────┴──────────────┴────────────────────────────────────────┘
-◄─────────────────── Range: bytes=0-131071 ───────────────────────────►
+◄─────────────────────── Range: bytes=0-131071 ────────────────────────►
 
 Mode 1 — INDEXED (archive > 128 KiB -> <= 2 GETs 1-level, <= 3 GETs 2-level)
 ┌──────────────┬──────────┬──────────┬───────────┬─────────────────────┐
 │ 96B Header   │ Metadata │ Root Dir │ Leaf Dirs │ Data Section        │
 │ (+ CRC32)    │ (opt.)   │ (key-srt)│ (auto 2L) │ (Hilbert + deduped) │
 └──────────────┴──────────┴──────────┴───────────┴─────────────────────┘
-◄────── GET #1: bytes=0-131071 ─────►              ◄─ GET #2: Coalesced ─►
+◄────── GET #1: bytes=0-131071 ──────►           ◄─ GET #2: Coalesced ─►
 ```
 
 - **Prefix-first layout:** Works everywhere (`Range: bytes=0-N`), avoiding HTTP suffix-range quirks.
@@ -99,6 +99,13 @@ const pack = HexPackReader.fromUrl("https://cdn.example.com/region.hpk", {
 // Single key lookup
 const { value, stats } = await pack.get("8928308280fffff");
 
+// Directory-only existence checks & key enumeration (0 Data Section reads)
+const exists = await pack.has("8928308280fffff");
+const presence = await pack.hasMany(["8928308280fffff", "8928308280bffff"]);
+for await (const key of pack.keys()) {
+  // Strictly ascending uint64 keys without fetching any payloads
+}
+
 // Batched spatial neighborhood lookup (automatically coalesces nearby spans)
 const batch = await pack.getMany(
   ["8928308280fffff", "8928308280bffff", "89283082807ffff"],
@@ -127,14 +134,20 @@ try {
 
 ```ts
 import { HexPackReader, type ByteSource } from "@kviria/hexpack";
-import { fileSource } from "@kviria/hexpack/node";
+import { fileSource, writePackFile } from "@kviria/hexpack/node";
+
+// Stream large archives directly to disk (1 MiB write buffer; supports precompressed blobs & AsyncIterable)
+const header = await writePackFile("./region.hpk", entryStream, {
+  keyKind: "h3",
+  payloadCompression: "gzip",
+});
 
 // Node.js positioned pread (never loads whole archive into RAM)
 const src = fileSource("./region.hpk");
 try {
   const reader = HexPackReader.fromSource(src);
   const report = await reader.verify({ deep: true });
-  console.log(report.valid, report.verifiedEntries);
+  console.log(header.totalArchiveBytes, report.valid, report.verifiedEntries);
 } finally {
   await src.close();
 }
@@ -162,20 +175,22 @@ export async function handleRequest(bucket: MyBucket, key: string, cells: string
   });
   return reader.getMany(cells);
 }
+// Inspect cache hit/miss/eviction telemetry: sharedDirCache.stats()
 ```
 
-### 4. CLI Inspector & Verifier
+### 4. CLI Inspector, Verifier & Diff
 
 ```bash
 npx hexpack inspect ./region.hpk
 npx hexpack verify  ./region.hpk --deep
+npx hexpack diff    ./old.hpk ./new.hpk --content
 ```
 
 ---
 
 ## Benchmarks
 
-Measured with `npm run bench` on **Node v24.22.3** (`linux x64`, `Intel Core i5-7300HQ @ 2.50GHz`).
+Measured with `npm run bench` on **Node.js `v24.22.3`**.
 
 ### 2D Locality Comparison (`4,096` cells × `1 KiB`, `150` × `5×5` 25-cell neighborhood queries, `maxGapBytes = 16 KiB`, `maxRequests = 4`)
 
@@ -189,8 +204,9 @@ Measured with `npm run bench` on **Node v24.22.3** (`linux x64`, `Intel Core i5-
 
 | Archive | On-Disk Size | Encode Time | Cold GETs | Lookup Latency (`p50` / `p95`) |
 |---|---:|---:|---:|---:|
-| **Mode 0** (`200` JSON cells) | `0.93 KiB` | `1.7 ms` | **1 GET** | `0.35 ms` / `0.94 ms` (cold 19-cell) |
-| **Mode 1 2-Level** (`25,000` cells; Root `0.16 KiB`, Leaves `60.9 KiB`) | `807.1 KiB` | `137.2 ms` | **3 GETs** | `0.009 ms` / `0.649 ms` (warm) |
+| **Mode 0** (`200` JSON cells) | `0.93 KiB` | `3.0 ms` | **1 GET** | `0.42 ms` / `1.09 ms` (cold 19-cell) |
+| **Mode 1 2-Level** (`25,000` cells; Root `0.16 KiB`, Leaves `60.9 KiB`) | `807.1 KiB` | `112.9 ms` | **3 GETs** | `0.011 ms` / `0.630 ms` (warm) |
+| **Precompressed gzip** (`5,000` cells, `precompressed: true`) | `382.2 KiB` | `19.2 ms` (`20.3×` vs raw `389.1 ms`) | **2 GETs** | — |
 
 ---
 

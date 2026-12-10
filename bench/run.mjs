@@ -1,6 +1,7 @@
 import { cpus, platform, arch } from "node:os";
 import {
   bufferSource,
+  compressBytes,
   encodePack,
   HexPackReader,
   latLngToMorton,
@@ -234,12 +235,41 @@ async function benchScaling() {
   }
   warmTimes.sort((a, b) => a - b);
 
+  // 3. Precompressed passthrough vs per-entry gzip compression (5,000 entries)
+  const preCount = 5000;
+  const rawEntries = Array.from({ length: preCount }, (_, i) => ({
+    key: 0x862830000000000n + BigInt(i * 41 + 1),
+    value: enc.encode(
+      JSON.stringify({ id: i, cell: i.toString(16), score: (i % 100) / 100, tags: ["a", "b", "c"] }),
+    ),
+    coord: [37.0 + (i % 80) * 0.01, -122.5 + Math.floor(i / 80) * 0.01],
+  }));
+  const preEntries = await Promise.all(
+    rawEntries.map(async (e) => ({
+      key: e.key,
+      coord: e.coord,
+      value: await compressBytes(e.value, "gzip"),
+      precompressed: true,
+    })),
+  );
+
+  const tRaw = performance.now();
+  await encodePack(rawEntries, { wholePackMaxBytes: 0, payloadCompression: "gzip" });
+  const rawGzipMs = performance.now() - tRaw;
+
+  const tPre = performance.now();
+  const preBytes = await encodePack(preEntries, { wholePackMaxBytes: 0, payloadCompression: "gzip" });
+  const preGzipMs = performance.now() - tPre;
+
   console.log("\n=== Mode Scaling & Throughput ===");
   console.log(
     `Mode 0 (200 entries):          size=${(mode0Bytes.byteLength / 1024).toFixed(2)} KiB | encode=${mode0EncodeMs.toFixed(1)} ms | cold 19-cell=${mode0ColdGets} GET, p50=${percentile(mode0Times, 50).toFixed(2)} ms (p95=${percentile(mode0Times, 95).toFixed(2)} ms)`,
   );
   console.log(
     `Mode 1 2-level (25k entries):  size=${(bigBytes.byteLength / 1024).toFixed(1)} KiB | rootDir=${(header.rootDirLength / 1024).toFixed(2)} KiB | leafDirs=${(header.leafDirsLength / 1024).toFixed(1)} KiB | encode=${bigEncodeMs.toFixed(1)} ms | cold lookup=${1 + coldSingle.stats.httpRequests} GETs total | warm lookup p50=${percentile(warmTimes, 50).toFixed(3)} ms (p95=${percentile(warmTimes, 95).toFixed(3)} ms)`,
+  );
+  console.log(
+    `Precompressed gzip (5k cells): size=${(preBytes.byteLength / 1024).toFixed(1)} KiB | raw encode=${rawGzipMs.toFixed(1)} ms | precompressed=${preGzipMs.toFixed(1)} ms (${(rawGzipMs / Math.max(0.1, preGzipMs)).toFixed(1)}x faster)`,
   );
 }
 
