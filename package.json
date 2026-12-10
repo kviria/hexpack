@@ -75,7 +75,7 @@
     "test:watch": "vitest",
     "bench": "npm run build && node bench/run.mjs",
     "demo": "npm run build && node demo/serve.mjs",
-    "check": "npm run typecheck && npm run lint && npm test && npm run build",
+    "check": "npm run typecheck && npm run lint && npm run build && npm test",
     "prepublishOnly": "npm run check"
   },
   "devDependencies": {

@@ -170,6 +170,20 @@ export function fetchSource(url: string | URL, options?: FetchSourceOptions): By
         );
       }
 
+      if (response.status === 416) {
+        if (readOpts?.ifMatch && etag && etag !== readOpts.ifMatch) {
+          throw new StalePackError(
+            `Remote archive changed during read (HTTP 416, ETag mismatch) for ${targetUrl}`,
+            readOpts.ifMatch,
+            etag,
+          );
+        }
+        throw new NetworkError(
+          `HTTP 416 Range Not Satisfiable fetching bytes=${offset}-${offset + length - 1} from ${targetUrl}`,
+          416,
+        );
+      }
+
       if (response.status === 200) {
         const bytes = new Uint8Array(await response.arrayBuffer());
         return {

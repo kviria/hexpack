@@ -2,7 +2,7 @@ import { SharedPromiseCache } from "./cache.js";
 import { decompressBytes } from "./compression.js";
 import { crc32 } from "./crc32.js";
 import { decodeDirectory, decodeWholeBody, lookupDirectory } from "./directory.js";
-import { HexPackError, InvalidPackError, StalePackError } from "./errors.js";
+import { HexPackError, InvalidPackError, NetworkError, StalePackError } from "./errors.js";
 import { decodeHeader } from "./header.js";
 import { parseKey } from "./keys.js";
 import { planRanges } from "./planner.js";
@@ -227,10 +227,26 @@ export class HexPackReader {
       };
     }
 
-    const res = await this.source.read(offset, length, {
-      signal,
-      ifMatch: this.conditionalRequests ? this.etag : undefined,
-    });
+    let res;
+    try {
+      res = await this.source.read(offset, length, {
+        signal,
+        ifMatch: this.conditionalRequests ? this.etag : undefined,
+      });
+    } catch (err) {
+      if (
+        err instanceof NetworkError &&
+        err.status === 416 &&
+        expectedArchiveSize !== null &&
+        offset < expectedArchiveSize
+      ) {
+        throw new StalePackError(
+          `Remote archive shrank or changed mid-read (HTTP 416 for valid offset ${offset} < ${expectedArchiveSize})`,
+          this.etag,
+        );
+      }
+      throw err;
+    }
     this.verifyEtag(res.etag);
     meter.httpRequests += 1;
     meter.bytesFetched += res.bytes.byteLength;
