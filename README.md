@@ -99,9 +99,11 @@ const pack = HexPackReader.fromUrl("https://cdn.example.com/region.hpk", {
 // Single key lookup
 const { value, stats } = await pack.get("8928308280fffff");
 
-// Directory-only existence checks & key enumeration (0 Data Section reads)
+// Directory-only existence checks, byte-span location & key enumeration (0 Data Section reads)
 const exists = await pack.has("8928308280fffff");
 const presence = await pack.hasMany(["8928308280fffff", "8928308280bffff"]);
+const { location } = await pack.locate("8928308280fffff"); // { offset, length, payloadCompression, etag }
+const located = await pack.locateMany(["8928308280fffff", "8928308280bffff"]);
 for await (const key of pack.keys()) {
   // Strictly ascending uint64 keys without fetching any payloads
 }

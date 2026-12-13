@@ -1,6 +1,6 @@
 {
   "name": "@kviria/hexpack",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Zero-dependency single-file binary archive and HTTP Range reader for uint64/H3 spatial key-value lookups in TypeScript",
   "license": "MIT",
   "type": "module",

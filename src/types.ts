@@ -168,6 +168,32 @@ export interface HasManyResult {
   readonly stats: ReadStats;
 }
 
+export interface EntryLocation {
+  /**
+   * Absolute byte offset of the stored payload in the archive (`header.dataOffset + entry.offset`).
+   * In Mode 0 (`MODE_WHOLE`), all entries live inside the single compressed Whole Body stream rather
+   * than individually addressable Data Section spans, so `offset` is `null` (use `get()` / `getMany()`).
+   */
+  readonly offset: number | null;
+  /** Stored payload byte length in the archive (`entry.length` in Mode 1; raw byte length in Mode 0). */
+  readonly length: number;
+  /** Payload compression codec declared in the archive header (`"none"` allows direct nested sub-range reads). */
+  readonly payloadCompression: CompressionName;
+  /** Archive ETag observed while resolving the directory (for consistency checks on follow-up nested reads). */
+  readonly etag?: string | undefined;
+}
+
+export interface LocateResult {
+  readonly key: bigint;
+  readonly location: EntryLocation | null;
+  readonly stats: ReadStats;
+}
+
+export interface LocateManyResult {
+  readonly locations: Map<bigint, EntryLocation | null>;
+  readonly stats: ReadStats;
+}
+
 export interface CacheStats {
   readonly hits: number;
   readonly misses: number;

@@ -16,6 +16,7 @@ import {
   type ByteSource,
   type CompressionCodecRegistry,
   type DirectoryEntry,
+  type EntryLocation,
   type EtagValidationMode,
   type FetchSourceOptions,
   type GetManyResult,
@@ -24,6 +25,8 @@ import {
   type HexPackHeader,
   type HexPackReaderOptions,
   type KeyInput,
+  type LocateManyResult,
+  type LocateResult,
   type RangePlanOptions,
   type RangeSpan,
   type ReadCallOptions,
@@ -860,6 +863,96 @@ export class HexPackReader {
       present.set(key, (hits.get(key) ?? null) !== null);
     }
     return { present, stats: finalizeStats(header.mode, meter, startMs) };
+  }
+
+  /**
+   * Resolve a single key's physical archive byte span (`offset`, `length`, `payloadCompression`,
+   * `etag`) using Root/Leaf directories only (`0` Data Section bytes fetched, `0` payload
+   * decompressions). Useful for issuing nested sub-range reads inside large uncompressed entries.
+   */
+  async locate(keyInput: KeyInput, options?: ReadCallOptions): Promise<LocateResult> {
+    const key = parseKey(keyInput);
+    const res = await this.locateMany([key], options);
+    return {
+      key,
+      location: res.locations.get(key) ?? null,
+      stats: res.stats,
+    };
+  }
+
+  /**
+   * Batch physical byte-span lookup over Root/Leaf directories only (`0` Data Section bytes
+   * fetched, `0` payload decompressions). Mode 1 returns exact absolute `[offset, offset + length)`
+   * archive byte coordinates; Mode 0 returns `offset: null` with the entry's raw byte length.
+   */
+  async locateMany(
+    keyInputs: Iterable<KeyInput>,
+    options?: ReadCallOptions,
+  ): Promise<LocateManyResult> {
+    const startMs = nowMs();
+    const signal = options?.signal;
+    const planOpts = this.mergePlanOptions(options);
+    const meter: CallMeter = {
+      httpRequests: 0,
+      bytesFetched: 0,
+      usefulBytes: 0,
+      cacheHits: 0,
+      spansRequested: 0,
+    };
+
+    const keys: bigint[] = [];
+    const uniqueKeySet = new Set<bigint>();
+    for (const rawKey of keyInputs) {
+      const k = parseKey(rawKey);
+      if (!uniqueKeySet.has(k)) {
+        uniqueKeySet.add(k);
+        keys.push(k);
+      }
+    }
+
+    const opened = await this.ensureOpened(meter, signal);
+    const { header } = opened;
+    const locations = new Map<bigint, EntryLocation | null>();
+
+    if (keys.length === 0) {
+      return { locations, stats: finalizeStats(header.mode, meter, startMs) };
+    }
+
+    if (header.mode === MODE_WHOLE) {
+      const wholeMap = opened.wholeMap!;
+      const etag = this.etag ?? opened.etag;
+      for (const key of keys) {
+        const val = wholeMap.get(key);
+        if (val !== undefined) {
+          locations.set(key, {
+            offset: null,
+            length: val.byteLength,
+            payloadCompression: header.payloadCompression,
+            ...(etag !== undefined ? { etag } : {}),
+          });
+        } else {
+          locations.set(key, null);
+        }
+      }
+      return { locations, stats: finalizeStats(header.mode, meter, startMs) };
+    }
+
+    const hits = await this.resolveKeysToDataSpans(opened, keys, planOpts, meter, signal);
+    const etag = this.etag ?? opened.etag;
+    for (const key of keys) {
+      const entry = hits.get(key) ?? null;
+      if (entry === null) {
+        locations.set(key, null);
+      } else {
+        locations.set(key, {
+          offset: header.dataOffset + entry.offset,
+          length: entry.length,
+          payloadCompression: header.payloadCompression,
+          ...(etag !== undefined ? { etag } : {}),
+        });
+      }
+    }
+    return { locations, stats: finalizeStats(header.mode, meter, startMs) };
   }
 
   /**
