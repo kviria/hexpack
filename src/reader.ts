@@ -1,12 +1,17 @@
 import { SharedPromiseCache, type ByteLruCache } from "./cache.js";
 import { decompressBytes } from "./compression.js";
 import { crc32 } from "./crc32.js";
-import { decodeDirectory, decodeWholeBody, lookupDirectory } from "./directory.js";
+import {
+  decodeDirectory,
+  decodeWholeBody,
+  findDirectoryRange,
+  lookupDirectory,
+} from "./directory.js";
 import { HexPackError, InvalidPackError, NetworkError, StalePackError } from "./errors.js";
 import { decodeHeader } from "./header.js";
-import { parseKey } from "./keys.js";
+import { MAX_UINT64, parseKey } from "./keys.js";
 import { planRanges } from "./planner.js";
-import { blobSource, bufferSource, fetchSource } from "./sources.js";
+import { blobSource, bufferSource, fetchSource, r2Source } from "./sources.js";
 import {
   DEFAULT_CACHE_MAX_BYTES,
   DEFAULT_MAX_DECOMPRESSED_BYTES,
@@ -20,13 +25,19 @@ import {
   type EtagValidationMode,
   type FetchSourceOptions,
   type GetManyResult,
+  type GetRangeResult,
   type GetResult,
+  type GetSliceResult,
   type HasManyResult,
   type HexPackHeader,
   type HexPackReaderOptions,
   type KeyInput,
+  type KeyRangeOptions,
+  type KeyValueEntry,
   type LocateManyResult,
   type LocateResult,
+  type R2BucketLike,
+  type R2SourceOptions,
   type RangePlanOptions,
   type RangeSpan,
   type ReadCallOptions,
@@ -43,6 +54,39 @@ interface OpenedArchive {
   readonly rootDir: readonly DirectoryEntry[] | null;
   readonly wholeMap: ReadonlyMap<bigint, Uint8Array> | null;
   readonly etag: string | undefined;
+}
+
+interface CachedPrefixBuffer {
+  readonly bytes: Uint8Array;
+  readonly etag: string | undefined;
+  readonly fullArchive: boolean;
+}
+
+function normalizeKeyRangeBounds(
+  minKeyInput: KeyInput,
+  maxKeyInput: KeyInput,
+  options?: KeyRangeOptions,
+): { readonly lo: bigint; readonly hi: bigint; readonly limit: number } | null {
+  const minRaw = parseKey(minKeyInput);
+  const maxRaw = parseKey(maxKeyInput);
+  const limit = options?.limit ?? Number.POSITIVE_INFINITY;
+  if (
+    limit !== Number.POSITIVE_INFINITY &&
+    (!Number.isSafeInteger(limit) || limit < 0)
+  ) {
+    throw new HexPackError(
+      "INVALID_ARGUMENT",
+      `limit must be a non-negative safe integer or Infinity, got ${limit}`,
+    );
+  }
+  const includeMin = options?.includeMin ?? true;
+  const includeMax = options?.includeMax ?? true;
+  if (!includeMin && minRaw === MAX_UINT64) return null;
+  if (!includeMax && maxRaw === 0n) return null;
+  const lo = includeMin ? minRaw : minRaw + 1n;
+  const hi = includeMax ? maxRaw : maxRaw - 1n;
+  if (lo > hi || limit === 0) return null;
+  return { lo, hi, limit };
 }
 
 interface CallMeter {
@@ -98,12 +142,16 @@ export class HexPackReader {
   private readonly maxDecompressedBytes: number;
   private readonly etagValidation: EtagValidationMode;
   private readonly conditionalRequests: boolean;
+  private readonly cachePrefixEnabled: boolean;
+  private readonly retryOnStale: boolean;
+  private readonly onStale: ((error: unknown) => void | Promise<void>) | undefined;
   private readonly defaultRangePlan: RangePlanOptions | undefined;
   private readonly codecs: CompressionCodecRegistry | undefined;
   private readonly cachePrefix: string;
 
   private readonly openCache: SharedPromiseCache<OpenedArchive>;
   private readonly leafCache: SharedPromiseCache<readonly DirectoryEntry[]>;
+  private readonly externalPrefixStore: ByteLruCache<CachedPrefixBuffer> | null;
 
   private etag: string | undefined;
   private fullArchiveBytes: Uint8Array | null = null;
@@ -117,6 +165,9 @@ export class HexPackReader {
     this.maxDecompressedBytes = options?.maxDecompressedBytes ?? DEFAULT_MAX_DECOMPRESSED_BYTES;
     this.etagValidation = options?.etagValidation ?? "strict";
     this.conditionalRequests = options?.conditionalRequests ?? false;
+    this.cachePrefixEnabled = options?.cachePrefix ?? false;
+    this.retryOnStale = options?.retryOnStale ?? false;
+    this.onStale = options?.onStale;
     this.defaultRangePlan = options?.rangePlan;
     this.codecs = options?.codecs;
     this.cachePrefix = `${options?.cacheKey ?? "default"}\0`;
@@ -146,6 +197,9 @@ export class HexPackReader {
         externalStore as unknown as ByteLruCache<readonly DirectoryEntry[]>,
         deduplicateInFlight,
       );
+      this.externalPrefixStore = this.cachePrefixEnabled
+        ? (externalStore as unknown as ByteLruCache<CachedPrefixBuffer>)
+        : null;
     } else {
       const cacheMaxBytes = options?.cacheMaxBytes ?? DEFAULT_CACHE_MAX_BYTES;
       this.openCache = new SharedPromiseCache<OpenedArchive>(
@@ -156,6 +210,7 @@ export class HexPackReader {
         cacheMaxBytes,
         deduplicateInFlight,
       );
+      this.externalPrefixStore = null;
     }
   }
 
@@ -194,10 +249,26 @@ export class HexPackReader {
     return new HexPackReader(blobSource(blob, { etag: options?.etag }), options);
   }
 
+  /** Construct a reader directly over a Cloudflare R2 bucket binding + object key. */
+  static fromR2(
+    bucket: R2BucketLike,
+    key: string,
+    options?: HexPackReaderOptions & R2SourceOptions,
+  ): HexPackReader {
+    return new HexPackReader(
+      r2Source(bucket, key, { conditionalRequests: options?.conditionalRequests }),
+      {
+        ...options,
+        cacheKey: options?.cacheKey ?? key,
+      },
+    );
+  }
+
   /** Clear cached state for this archive (useful after a `StalePackError` to reload). */
   reset(): void {
     this.openCache.deletePrefix(this.cachePrefix);
     this.leafCache.deletePrefix(this.cachePrefix);
+    this.externalPrefixStore?.deletePrefix(this.cachePrefix);
     this.etag = undefined;
     this.fullArchiveBytes = null;
     this.initialPrefetch = null;
@@ -213,8 +284,40 @@ export class HexPackReader {
     return `${this.cachePrefix}open`;
   }
 
+  private prefixCacheKey(): string {
+    return `${this.cachePrefix}prefix`;
+  }
+
   private leafCacheKey(offset: number, length: number): string {
     return `${this.cachePrefix}leaf:${offset}:${length}`;
+  }
+
+  private async runWithStaleRetry<T>(
+    signal: AbortSignal | undefined,
+    op: (bypassCache: boolean) => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await op(false);
+    } catch (err) {
+      if (!this.retryOnStale || !(err instanceof StalePackError)) {
+        throw err;
+      }
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error
+          ? signal.reason
+          : new Error("The operation was aborted");
+      }
+      this.reset();
+      if (this.onStale) {
+        await this.onStale(err);
+      }
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error
+          ? signal.reason
+          : new Error("The operation was aborted");
+      }
+      return await op(true);
+    }
   }
 
   private isLocallyCovered(offset: number, length: number): boolean {
@@ -252,6 +355,7 @@ export class HexPackReader {
     expectedArchiveSize: number | null,
     meter: CallMeter,
     signal?: AbortSignal,
+    bypassCache?: boolean,
   ): Promise<RawSpanResult> {
     if (this.fullArchiveBytes !== null) {
       const end = Math.min(this.fullArchiveBytes.byteLength, offset + length);
@@ -280,6 +384,7 @@ export class HexPackReader {
       res = await this.source.read(offset, length, {
         signal,
         ifMatch: this.conditionalRequests ? this.etag : undefined,
+        ...(bypassCache ? { bypassCache: true } : {}),
       });
     } catch (err) {
       if (
@@ -339,6 +444,7 @@ export class HexPackReader {
   private async ensureOpened(
     meter: CallMeter,
     signal?: AbortSignal,
+    bypassCache?: boolean,
   ): Promise<OpenedArchive> {
     const cacheKey = this.openCacheKey();
 
@@ -358,6 +464,7 @@ export class HexPackReader {
         // GET #1: prefix read [0, prefetchBytes).
         const first = await this.source.read(0, this.prefetchBytes, {
           signal: internalSignal,
+          ...(bypassCache ? { bypassCache: true } : {}),
         });
         localEtag = this.checkEtagPair(localEtag, first.etag);
         localRequests += 1;
@@ -407,6 +514,7 @@ export class HexPackReader {
             more = await this.source.read(header.rootDirOffset, header.rootDirLength, {
               signal: internalSignal,
               ifMatch: this.conditionalRequests ? localEtag : undefined,
+              ...(bypassCache ? { bypassCache: true } : {}),
             });
           } catch (err) {
             if (err instanceof NetworkError && err.status === 416) {
@@ -482,6 +590,17 @@ export class HexPackReader {
         bootHttpRequests = localRequests;
         bootBytesFetched = localBytesFetched;
 
+        if (this.externalPrefixStore) {
+          const prefixBytes = localFull ?? localPrefetch;
+          if (prefixBytes !== null) {
+            this.externalPrefixStore.set(
+              this.prefixCacheKey(),
+              { bytes: prefixBytes, etag: localEtag, fullArchive: localFull !== null },
+              prefixBytes.byteLength,
+            );
+          }
+        }
+
         const cacheCost =
           header.mode === MODE_WHOLE
             ? Math.max(128, decompressedRoot.byteLength)
@@ -497,6 +616,28 @@ export class HexPackReader {
 
     if (fromCache) {
       meter.cacheHits += 1;
+      // Restore cached [0, P) prefix buffer onto fresh per-request readers when `cachePrefix: true`.
+      if (
+        this.externalPrefixStore &&
+        this.fullArchiveBytes === null &&
+        this.initialPrefetch === null
+      ) {
+        const cachedPrefix = this.externalPrefixStore.get(this.prefixCacheKey());
+        if (cachedPrefix) {
+          const etagMatches =
+            this.etagValidation === "ignore" ||
+            cachedPrefix.etag === undefined ||
+            value.etag === undefined ||
+            cachedPrefix.etag === value.etag;
+          if (etagMatches) {
+            if (cachedPrefix.fullArchive) {
+              this.fullArchiveBytes = cachedPrefix.bytes;
+            } else {
+              this.initialPrefetch = cachedPrefix.bytes;
+            }
+          }
+        }
+      }
     } else {
       meter.httpRequests += bootHttpRequests;
       meter.bytesFetched += bootBytesFetched;
@@ -506,15 +647,17 @@ export class HexPackReader {
 
   /** Fetch and validate the 96-byte HPK1 archive header (plus root directory / whole body). */
   async getHeader(options?: { readonly signal?: AbortSignal | undefined }): Promise<HexPackHeader> {
-    const meter: CallMeter = {
-      httpRequests: 0,
-      bytesFetched: 0,
-      usefulBytes: 0,
-      cacheHits: 0,
-      spansRequested: 0,
-    };
-    const opened = await this.ensureOpened(meter, options?.signal);
-    return opened.header;
+    return this.runWithStaleRetry(options?.signal, async (bypassCache) => {
+      const meter: CallMeter = {
+        httpRequests: 0,
+        bytesFetched: 0,
+        usefulBytes: 0,
+        cacheHits: 0,
+        spansRequested: 0,
+      };
+      const opened = await this.ensureOpened(meter, options?.signal, bypassCache);
+      return opened.header;
+    });
   }
 
   /**
@@ -524,45 +667,48 @@ export class HexPackReader {
   async getRawMetadata(options?: {
     readonly signal?: AbortSignal | undefined;
   }): Promise<Uint8Array | null> {
-    const meter: CallMeter = {
-      httpRequests: 0,
-      bytesFetched: 0,
-      usefulBytes: 0,
-      cacheHits: 0,
-      spansRequested: 0,
-    };
-    const opened = await this.ensureOpened(meter, options?.signal);
-    if (this.rawMetadataLoaded) {
-      return this.cachedRawMetadata ? this.cachedRawMetadata.slice() : null;
-    }
-    const { header } = opened;
-    if (header.metadataLength === 0) {
-      this.rawMetadataLoaded = true;
-      this.cachedRawMetadata = null;
-      return null;
-    }
-    const rawMeta = await this.fetchRawSpan(
-      header.metadataOffset,
-      header.metadataLength,
-      header.totalArchiveBytes,
-      meter,
-      options?.signal,
-    );
-    const actualCrc = crc32(rawMeta.bytes);
-    if (actualCrc !== header.metadataCrc32) {
-      throw new InvalidPackError(
-        `Metadata CRC32 mismatch (expected 0x${header.metadataCrc32.toString(16)}, got 0x${actualCrc.toString(16)})`,
+    return this.runWithStaleRetry(options?.signal, async (bypassCache) => {
+      const meter: CallMeter = {
+        httpRequests: 0,
+        bytesFetched: 0,
+        usefulBytes: 0,
+        cacheHits: 0,
+        spansRequested: 0,
+      };
+      const opened = await this.ensureOpened(meter, options?.signal, bypassCache);
+      if (this.rawMetadataLoaded) {
+        return this.cachedRawMetadata ? this.cachedRawMetadata.slice() : null;
+      }
+      const { header } = opened;
+      if (header.metadataLength === 0) {
+        this.rawMetadataLoaded = true;
+        this.cachedRawMetadata = null;
+        return null;
+      }
+      const rawMeta = await this.fetchRawSpan(
+        header.metadataOffset,
+        header.metadataLength,
+        header.totalArchiveBytes,
+        meter,
+        options?.signal,
+        bypassCache,
       );
-    }
-    const decompressed = await decompressBytes(
-      rawMeta.bytes,
-      header.internalCompression,
-      this.maxDecompressedBytes,
-      this.codecs,
-    );
-    this.rawMetadataLoaded = true;
-    this.cachedRawMetadata = decompressed;
-    return decompressed.slice();
+      const actualCrc = crc32(rawMeta.bytes);
+      if (actualCrc !== header.metadataCrc32) {
+        throw new InvalidPackError(
+          `Metadata CRC32 mismatch (expected 0x${header.metadataCrc32.toString(16)}, got 0x${actualCrc.toString(16)})`,
+        );
+      }
+      const decompressed = await decompressBytes(
+        rawMeta.bytes,
+        header.internalCompression,
+        this.maxDecompressedBytes,
+        this.codecs,
+      );
+      this.rawMetadataLoaded = true;
+      this.cachedRawMetadata = decompressed;
+      return decompressed.slice();
+    });
   }
 
   /** Read and parse the optional UTF-8 JSON metadata section (returns `null` if archive has no metadata). */
@@ -595,6 +741,7 @@ export class HexPackReader {
     planOpts: RangePlanOptions,
     meter: CallMeter,
     signal?: AbortSignal,
+    bypassCache?: boolean,
   ): Promise<Map<string, readonly DirectoryEntry[]>> {
     const resolved = new Map<string, readonly DirectoryEntry[]>();
     if (leafPointers.length === 0) return resolved;
@@ -623,6 +770,7 @@ export class HexPackReader {
             header.totalArchiveBytes,
             leafMeter,
             internalSignal,
+            bypassCache,
           );
           const decompressed = await decompressBytes(
             raw.bytes,
@@ -714,6 +862,7 @@ export class HexPackReader {
           header.totalArchiveBytes,
           meter,
           signal,
+          bypassCache,
         );
         await decodeAndCacheLeaf(target.cacheKey, raw.bytes);
       }),
@@ -733,6 +882,7 @@ export class HexPackReader {
           header.totalArchiveBytes,
           meter,
           signal,
+          bypassCache,
         );
         return { offset: span.offset, bytes: res.bytes };
       }),
@@ -767,6 +917,7 @@ export class HexPackReader {
     planOpts: RangePlanOptions,
     meter: CallMeter,
     signal?: AbortSignal,
+    bypassCache?: boolean,
   ): Promise<Map<bigint, DirectoryEntry | null>> {
     const out = new Map<bigint, DirectoryEntry | null>();
     const rootDir = opened.rootDir!;
@@ -791,6 +942,7 @@ export class HexPackReader {
         planOpts,
         meter,
         signal,
+        bypassCache,
       );
       for (const { key, leafPtr } of leafLookups) {
         const cacheKey = this.leafCacheKey(leafPtr.offset, leafPtr.length);
@@ -824,13 +976,6 @@ export class HexPackReader {
     const startMs = nowMs();
     const signal = options?.signal;
     const planOpts = this.mergePlanOptions(options);
-    const meter: CallMeter = {
-      httpRequests: 0,
-      bytesFetched: 0,
-      usefulBytes: 0,
-      cacheHits: 0,
-      spansRequested: 0,
-    };
 
     const keys: bigint[] = [];
     const uniqueKeySet = new Set<bigint>();
@@ -842,27 +987,36 @@ export class HexPackReader {
       }
     }
 
-    const opened = await this.ensureOpened(meter, signal);
-    const { header } = opened;
-    const present = new Map<bigint, boolean>();
+    return this.runWithStaleRetry(signal, async (bypassCache) => {
+      const meter: CallMeter = {
+        httpRequests: 0,
+        bytesFetched: 0,
+        usefulBytes: 0,
+        cacheHits: 0,
+        spansRequested: 0,
+      };
+      const opened = await this.ensureOpened(meter, signal, bypassCache);
+      const { header } = opened;
+      const present = new Map<bigint, boolean>();
 
-    if (keys.length === 0) {
-      return { present, stats: finalizeStats(header.mode, meter, startMs) };
-    }
+      if (keys.length === 0) {
+        return { present, stats: finalizeStats(header.mode, meter, startMs) };
+      }
 
-    if (header.mode === MODE_WHOLE) {
-      const wholeMap = opened.wholeMap!;
+      if (header.mode === MODE_WHOLE) {
+        const wholeMap = opened.wholeMap!;
+        for (const key of keys) {
+          present.set(key, wholeMap.has(key));
+        }
+        return { present, stats: finalizeStats(header.mode, meter, startMs) };
+      }
+
+      const hits = await this.resolveKeysToDataSpans(opened, keys, planOpts, meter, signal, bypassCache);
       for (const key of keys) {
-        present.set(key, wholeMap.has(key));
+        present.set(key, (hits.get(key) ?? null) !== null);
       }
       return { present, stats: finalizeStats(header.mode, meter, startMs) };
-    }
-
-    const hits = await this.resolveKeysToDataSpans(opened, keys, planOpts, meter, signal);
-    for (const key of keys) {
-      present.set(key, (hits.get(key) ?? null) !== null);
-    }
-    return { present, stats: finalizeStats(header.mode, meter, startMs) };
+    });
   }
 
   /**
@@ -892,13 +1046,6 @@ export class HexPackReader {
     const startMs = nowMs();
     const signal = options?.signal;
     const planOpts = this.mergePlanOptions(options);
-    const meter: CallMeter = {
-      httpRequests: 0,
-      bytesFetched: 0,
-      usefulBytes: 0,
-      cacheHits: 0,
-      spansRequested: 0,
-    };
 
     const keys: bigint[] = [];
     const uniqueKeySet = new Set<bigint>();
@@ -910,49 +1057,58 @@ export class HexPackReader {
       }
     }
 
-    const opened = await this.ensureOpened(meter, signal);
-    const { header } = opened;
-    const locations = new Map<bigint, EntryLocation | null>();
+    return this.runWithStaleRetry(signal, async (bypassCache) => {
+      const meter: CallMeter = {
+        httpRequests: 0,
+        bytesFetched: 0,
+        usefulBytes: 0,
+        cacheHits: 0,
+        spansRequested: 0,
+      };
+      const opened = await this.ensureOpened(meter, signal, bypassCache);
+      const { header } = opened;
+      const locations = new Map<bigint, EntryLocation | null>();
 
-    if (keys.length === 0) {
-      return { locations, stats: finalizeStats(header.mode, meter, startMs) };
-    }
+      if (keys.length === 0) {
+        return { locations, stats: finalizeStats(header.mode, meter, startMs) };
+      }
 
-    if (header.mode === MODE_WHOLE) {
-      const wholeMap = opened.wholeMap!;
+      if (header.mode === MODE_WHOLE) {
+        const wholeMap = opened.wholeMap!;
+        const etag = this.etag ?? opened.etag;
+        for (const key of keys) {
+          const val = wholeMap.get(key);
+          if (val !== undefined) {
+            locations.set(key, {
+              offset: null,
+              length: val.byteLength,
+              payloadCompression: header.payloadCompression,
+              ...(etag !== undefined ? { etag } : {}),
+            });
+          } else {
+            locations.set(key, null);
+          }
+        }
+        return { locations, stats: finalizeStats(header.mode, meter, startMs) };
+      }
+
+      const hits = await this.resolveKeysToDataSpans(opened, keys, planOpts, meter, signal, bypassCache);
       const etag = this.etag ?? opened.etag;
       for (const key of keys) {
-        const val = wholeMap.get(key);
-        if (val !== undefined) {
+        const entry = hits.get(key) ?? null;
+        if (entry === null) {
+          locations.set(key, null);
+        } else {
           locations.set(key, {
-            offset: null,
-            length: val.byteLength,
+            offset: header.dataOffset + entry.offset,
+            length: entry.length,
             payloadCompression: header.payloadCompression,
             ...(etag !== undefined ? { etag } : {}),
           });
-        } else {
-          locations.set(key, null);
         }
       }
       return { locations, stats: finalizeStats(header.mode, meter, startMs) };
-    }
-
-    const hits = await this.resolveKeysToDataSpans(opened, keys, planOpts, meter, signal);
-    const etag = this.etag ?? opened.etag;
-    for (const key of keys) {
-      const entry = hits.get(key) ?? null;
-      if (entry === null) {
-        locations.set(key, null);
-      } else {
-        locations.set(key, {
-          offset: header.dataOffset + entry.offset,
-          length: entry.length,
-          payloadCompression: header.payloadCompression,
-          ...(etag !== undefined ? { etag } : {}),
-        });
-      }
-    }
-    return { locations, stats: finalizeStats(header.mode, meter, startMs) };
+    });
   }
 
   /**
@@ -1040,6 +1196,512 @@ export class HexPackReader {
     }
   }
 
+  /**
+   * Enumerate keys within `[minKey, maxKey]` in strictly ascending `uint64` order using
+   * `O(log N)` Root/Leaf directory binary search (`0` Data Section bytes fetched and `0`
+   * out-of-range Leaf Directory reads).
+   */
+  async *keysInRange(
+    minKeyInput: KeyInput,
+    maxKeyInput: KeyInput,
+    options?: KeyRangeOptions,
+  ): AsyncGenerator<bigint, void, void> {
+    const bounds = normalizeKeyRangeBounds(minKeyInput, maxKeyInput, options);
+    if (bounds === null) return;
+    const { lo, hi, limit } = bounds;
+    const signal = options?.signal;
+    const planOpts = this.mergePlanOptions(options);
+
+    let yielded = 0;
+
+    const runPass = async function* (
+      reader: HexPackReader,
+      bypassCache: boolean,
+    ): AsyncGenerator<bigint, void, void> {
+      const meter: CallMeter = {
+        httpRequests: 0,
+        bytesFetched: 0,
+        usefulBytes: 0,
+        cacheHits: 0,
+        spansRequested: 0,
+      };
+      const opened = await reader.ensureOpened(meter, signal, bypassCache);
+      const { header } = opened;
+
+      if (header.mode === MODE_WHOLE) {
+        for (const key of opened.wholeMap!.keys()) {
+          if (signal?.aborted) {
+            throw signal.reason instanceof Error
+              ? signal.reason
+              : new Error("The operation was aborted");
+          }
+          if (key < lo) continue;
+          if (key > hi) break;
+          yield key;
+          yielded += 1;
+          if (yielded >= limit) return;
+        }
+        return;
+      }
+
+      const rootMatches = findDirectoryRange(opened.rootDir!, lo, hi);
+      const LEAF_BATCH_SIZE = 16;
+      let pendingLeaves: DirectoryEntry[] = [];
+
+      const flushLeaves = async function* (
+        batch: readonly DirectoryEntry[],
+      ): AsyncGenerator<bigint, void, void> {
+        if (batch.length === 0 || yielded >= limit) return;
+        if (signal?.aborted) {
+          throw signal.reason instanceof Error
+            ? signal.reason
+            : new Error("The operation was aborted");
+        }
+        const leafMap = await reader.resolveLeafDirectories(
+          header,
+          batch,
+          planOpts,
+          meter,
+          signal,
+          bypassCache,
+        );
+        for (const ptr of batch) {
+          const cacheKey = reader.leafCacheKey(ptr.offset, ptr.length);
+          const leafEntries = leafMap.get(cacheKey);
+          if (!leafEntries) continue;
+          const matching = findDirectoryRange(leafEntries, lo, hi);
+          for (const le of matching) {
+            const runEnd = le.key + BigInt(le.runLength) - 1n;
+            const start = le.key < lo ? lo : le.key;
+            const end = runEnd > hi ? hi : runEnd;
+            for (let k = start; k <= end; k += 1n) {
+              yield k;
+              yielded += 1;
+              if (yielded >= limit) return;
+              if (k === MAX_UINT64) break;
+            }
+          }
+        }
+      };
+
+      for (const entry of rootMatches) {
+        if (yielded >= limit) return;
+        if (entry.runLength === 0) {
+          pendingLeaves.push(entry);
+          if (pendingLeaves.length >= LEAF_BATCH_SIZE) {
+            yield* flushLeaves(pendingLeaves);
+            pendingLeaves = [];
+          }
+        } else {
+          if (pendingLeaves.length > 0) {
+            yield* flushLeaves(pendingLeaves);
+            pendingLeaves = [];
+            if (yielded >= limit) return;
+          }
+          if (signal?.aborted) {
+            throw signal.reason instanceof Error
+              ? signal.reason
+              : new Error("The operation was aborted");
+          }
+          const runEnd = entry.key + BigInt(entry.runLength) - 1n;
+          const start = entry.key < lo ? lo : entry.key;
+          const end = runEnd > hi ? hi : runEnd;
+          for (let k = start; k <= end; k += 1n) {
+            yield k;
+            yielded += 1;
+            if (yielded >= limit) return;
+            if (k === MAX_UINT64) break;
+          }
+        }
+      }
+
+      if (pendingLeaves.length > 0 && yielded < limit) {
+        yield* flushLeaves(pendingLeaves);
+      }
+    };
+
+    try {
+      yield* runPass(this, false);
+    } catch (err) {
+      if (!this.retryOnStale || !(err instanceof StalePackError) || yielded > 0) {
+        throw err;
+      }
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error
+          ? signal.reason
+          : new Error("The operation was aborted");
+      }
+      this.reset();
+      if (this.onStale) {
+        await this.onStale(err);
+      }
+      yield* runPass(this, true);
+    }
+  }
+
+  /**
+   * Read all entries whose keys lie within `[minKey, maxKey]` in strictly ascending `uint64`
+   * order. Uses `O(log N)` Root/Leaf directory binary search and coalesces matching payload spans
+   * in minimal HTTP Range GETs.
+   */
+  async getRange(
+    minKeyInput: KeyInput,
+    maxKeyInput: KeyInput,
+    options?: KeyRangeOptions,
+  ): Promise<GetRangeResult> {
+    const startMs = nowMs();
+    const bounds = normalizeKeyRangeBounds(minKeyInput, maxKeyInput, options);
+    const signal = options?.signal;
+    const planOpts = this.mergePlanOptions(options);
+
+    return this.runWithStaleRetry(signal, async (bypassCache) => {
+      const meter: CallMeter = {
+        httpRequests: 0,
+        bytesFetched: 0,
+        usefulBytes: 0,
+        cacheHits: 0,
+        spansRequested: 0,
+      };
+      const opened = await this.ensureOpened(meter, signal, bypassCache);
+      const { header } = opened;
+
+      if (bounds === null) {
+        return { entries: [], stats: finalizeStats(header.mode, meter, startMs) };
+      }
+
+      const { lo, hi, limit } = bounds;
+
+      if (header.mode === MODE_WHOLE) {
+        const entries: KeyValueEntry[] = [];
+        for (const [key, val] of opened.wholeMap!.entries()) {
+          if (key < lo) continue;
+          if (key > hi) break;
+          entries.push({ key, value: val.slice() });
+          meter.usefulBytes += val.byteLength;
+          if (entries.length >= limit) break;
+        }
+        return { entries, stats: finalizeStats(header.mode, meter, startMs) };
+      }
+
+      const rootMatches = findDirectoryRange(opened.rootDir!, lo, hi);
+      const matchedPairs: Array<{ key: bigint; entry: DirectoryEntry }> = [];
+      const LEAF_BATCH_SIZE = 16;
+      let pendingLeaves: DirectoryEntry[] = [];
+
+      const flushLeaves = async (batch: readonly DirectoryEntry[]): Promise<void> => {
+        if (batch.length === 0 || matchedPairs.length >= limit) return;
+        const leafMap = await this.resolveLeafDirectories(
+          header,
+          batch,
+          planOpts,
+          meter,
+          signal,
+          bypassCache,
+        );
+        for (const ptr of batch) {
+          const cacheKey = this.leafCacheKey(ptr.offset, ptr.length);
+          const leafEntries = leafMap.get(cacheKey);
+          if (!leafEntries) continue;
+          for (const le of findDirectoryRange(leafEntries, lo, hi)) {
+            const runEnd = le.key + BigInt(le.runLength) - 1n;
+            const start = le.key < lo ? lo : le.key;
+            const end = runEnd > hi ? hi : runEnd;
+            for (let k = start; k <= end; k += 1n) {
+              matchedPairs.push({ key: k, entry: le });
+              if (matchedPairs.length >= limit) return;
+              if (k === MAX_UINT64) break;
+            }
+          }
+        }
+      };
+
+      for (const entry of rootMatches) {
+        if (matchedPairs.length >= limit) break;
+        if (entry.runLength === 0) {
+          pendingLeaves.push(entry);
+          if (pendingLeaves.length >= LEAF_BATCH_SIZE) {
+            await flushLeaves(pendingLeaves);
+            pendingLeaves = [];
+          }
+        } else {
+          if (pendingLeaves.length > 0) {
+            await flushLeaves(pendingLeaves);
+            pendingLeaves = [];
+            if (matchedPairs.length >= limit) break;
+          }
+          const runEnd = entry.key + BigInt(entry.runLength) - 1n;
+          const start = entry.key < lo ? lo : entry.key;
+          const end = runEnd > hi ? hi : runEnd;
+          for (let k = start; k <= end; k += 1n) {
+            matchedPairs.push({ key: k, entry });
+            if (matchedPairs.length >= limit) break;
+            if (k === MAX_UINT64) break;
+          }
+        }
+      }
+      if (pendingLeaves.length > 0 && matchedPairs.length < limit) {
+        await flushLeaves(pendingLeaves);
+      }
+
+      if (matchedPairs.length === 0) {
+        return { entries: [], stats: finalizeStats(header.mode, meter, startMs) };
+      }
+
+      const spanGroups = new Map<
+        string,
+        { absOffset: number; length: number; indices: number[] }
+      >();
+      const rawSpansToFetch: RangeSpan[] = [];
+      const values = new Array<Uint8Array>(matchedPairs.length);
+
+      for (let i = 0; i < matchedPairs.length; i += 1) {
+        const entry = matchedPairs[i]!.entry;
+        if (entry.length === 0) {
+          values[i] = new Uint8Array(0);
+          continue;
+        }
+        const absOffset = header.dataOffset + entry.offset;
+        const spanKey = `${absOffset}:${entry.length}`;
+        const group = spanGroups.get(spanKey);
+        if (group) {
+          group.indices.push(i);
+        } else {
+          spanGroups.set(spanKey, { absOffset, length: entry.length, indices: [i] });
+          meter.usefulBytes += entry.length;
+          rawSpansToFetch.push({ offset: absOffset, length: entry.length });
+        }
+      }
+
+      if (rawSpansToFetch.length > 0) {
+        const remoteSpans: RangeSpan[] = [];
+        for (const span of rawSpansToFetch) {
+          if (!this.isLocallyCovered(span.offset, span.length)) {
+            remoteSpans.push(span);
+          }
+        }
+        const planned = remoteSpans.length > 0 ? planRanges(remoteSpans, planOpts) : [];
+        meter.spansRequested = planned.length;
+
+        const fetchedBuffers = await Promise.all(
+          planned.map(async (span) => {
+            const res = await this.fetchRawSpan(
+              span.offset,
+              span.length,
+              header.totalArchiveBytes,
+              meter,
+              signal,
+              bypassCache,
+            );
+            return { offset: span.offset, bytes: res.bytes };
+          }),
+        );
+
+        const extractOnDiskSlice = (absOffset: number, length: number): Uint8Array => {
+          if (this.fullArchiveBytes !== null) {
+            meter.cacheHits += 1;
+            return this.fullArchiveBytes.subarray(absOffset, absOffset + length);
+          }
+          if (
+            this.initialPrefetch !== null &&
+            absOffset + length <= this.initialPrefetch.byteLength
+          ) {
+            meter.cacheHits += 1;
+            return this.initialPrefetch.subarray(absOffset, absOffset + length);
+          }
+          const holder = fetchedBuffers.find(
+            (b) => absOffset >= b.offset && absOffset + length <= b.offset + b.bytes.byteLength,
+          );
+          if (!holder) {
+            throw new InvalidPackError(
+              `Missing fetched data span [${absOffset}, ${absOffset + length})`,
+            );
+          }
+          return holder.bytes.subarray(absOffset - holder.offset, absOffset - holder.offset + length);
+        };
+
+        await Promise.all(
+          Array.from(spanGroups.values()).map(async (group) => {
+            const onDisk = extractOnDiskSlice(group.absOffset, group.length);
+            const decoded = await decompressBytes(
+              onDisk,
+              header.payloadCompression,
+              this.maxDecompressedBytes,
+              this.codecs,
+            );
+            for (let j = 0; j < group.indices.length; j += 1) {
+              values[group.indices[j]!] = j === 0 ? decoded : decoded.slice();
+            }
+          }),
+        );
+      }
+
+      const entries: KeyValueEntry[] = matchedPairs.map((p, idx) => ({
+        key: p.key,
+        value: values[idx]!,
+      }));
+      return { entries, stats: finalizeStats(header.mode, meter, startMs) };
+    });
+  }
+
+  /**
+   * Read an exact byte slice `[offset, offset + length)` from an uncompressed entry across both
+   * Mode 0 and Mode 1 with automatic `initialPrefetch` hit reuse and strict `ETag` verification.
+   *
+   * Supports negative `offset` values relative to the entry's end (clamped to `[0, entryLength]`),
+   * making nested binary footers/indexes (e.g. `getSlice(key, -64, 64)`) a single Range read.
+   */
+  async getSlice(
+    keyInput: KeyInput,
+    offset: number,
+    length: number,
+    options?: ReadCallOptions,
+  ): Promise<GetSliceResult> {
+    const startMs = nowMs();
+    const key = parseKey(keyInput);
+    if (!Number.isSafeInteger(offset)) {
+      throw new HexPackError("INVALID_ARGUMENT", `Slice offset must be a safe integer, got ${offset}`);
+    }
+    if (!Number.isSafeInteger(length) || length < 0) {
+      throw new HexPackError(
+        "INVALID_ARGUMENT",
+        `Slice length must be a non-negative safe integer, got ${length}`,
+      );
+    }
+
+    const signal = options?.signal;
+    const planOpts = this.mergePlanOptions(options);
+
+    return this.runWithStaleRetry(signal, async (bypassCache) => {
+      const meter: CallMeter = {
+        httpRequests: 0,
+        bytesFetched: 0,
+        usefulBytes: 0,
+        cacheHits: 0,
+        spansRequested: 0,
+      };
+      const opened = await this.ensureOpened(meter, signal, bypassCache);
+      const { header } = opened;
+
+      if (header.mode === MODE_WHOLE) {
+        const val = opened.wholeMap!.get(key);
+        if (val === undefined) {
+          return {
+            key,
+            value: null,
+            entryLength: null,
+            sliceOffset: null,
+            stats: finalizeStats(header.mode, meter, startMs),
+          };
+        }
+        const entryLength = val.byteLength;
+        const start =
+          offset < 0
+            ? Math.max(0, entryLength + offset)
+            : Math.min(entryLength, offset);
+        const end = Math.min(entryLength, start + length);
+        const slice = end > start ? val.slice(start, end) : new Uint8Array(0);
+        meter.usefulBytes += slice.byteLength;
+        return {
+          key,
+          value: slice,
+          entryLength,
+          sliceOffset: start,
+          stats: finalizeStats(header.mode, meter, startMs),
+        };
+      }
+
+      if (header.payloadCompression !== "none") {
+        throw new HexPackError(
+          "INVALID_ARGUMENT",
+          `getSlice() requires an uncompressed payload ("none"), got "${header.payloadCompression}"; use get() for compressed entries`,
+        );
+      }
+
+      const hits = await this.resolveKeysToDataSpans(
+        opened,
+        [key],
+        planOpts,
+        meter,
+        signal,
+        bypassCache,
+      );
+      const entry = hits.get(key) ?? null;
+      if (entry === null) {
+        return {
+          key,
+          value: null,
+          entryLength: null,
+          sliceOffset: null,
+          stats: finalizeStats(header.mode, meter, startMs),
+        };
+      }
+
+      const entryLength = entry.length;
+      const start =
+        offset < 0
+          ? Math.max(0, entryLength + offset)
+          : Math.min(entryLength, offset);
+      const end = Math.min(entryLength, start + length);
+      const sliceLen = Math.max(0, end - start);
+
+      if (sliceLen === 0) {
+        return {
+          key,
+          value: new Uint8Array(0),
+          entryLength,
+          sliceOffset: start,
+          stats: finalizeStats(header.mode, meter, startMs),
+        };
+      }
+
+      const absOffset = header.dataOffset + entry.offset + start;
+      meter.usefulBytes += sliceLen;
+      if (!this.isLocallyCovered(absOffset, sliceLen)) {
+        meter.spansRequested = 1;
+      }
+      const raw = await this.fetchRawSpan(
+        absOffset,
+        sliceLen,
+        header.totalArchiveBytes,
+        meter,
+        signal,
+        bypassCache,
+      );
+      const slice =
+        raw.bytes.byteLength === sliceLen
+          ? raw.fromCache
+            ? raw.bytes.slice()
+            : raw.bytes
+          : raw.bytes.slice(0, sliceLen);
+
+      return {
+        key,
+        value: slice,
+        entryLength,
+        sliceOffset: start,
+        stats: finalizeStats(header.mode, meter, startMs),
+      };
+    });
+  }
+
+  /**
+   * Convenience wrapper around `getSlice()` reading up to the trailing `maxLength` bytes of an
+   * uncompressed entry (ideal for nested footer/trailer indexes across Mode 0 and Mode 1).
+   */
+  async getSuffix(
+    keyInput: KeyInput,
+    maxLength: number,
+    options?: ReadCallOptions,
+  ): Promise<GetSliceResult> {
+    if (!Number.isSafeInteger(maxLength) || maxLength < 0) {
+      throw new HexPackError(
+        "INVALID_ARGUMENT",
+        `Suffix length must be a non-negative safe integer, got ${maxLength}`,
+      );
+    }
+    return this.getSlice(keyInput, -maxLength, maxLength, options);
+  }
+
   /** Look up a single `uint64` / H3 hex key and return its payload plus read telemetry. */
   async get(keyInput: KeyInput, options?: ReadCallOptions): Promise<GetResult> {
     const key = parseKey(keyInput);
@@ -1063,13 +1725,6 @@ export class HexPackReader {
     const startMs = nowMs();
     const signal = options?.signal;
     const planOpts = this.mergePlanOptions(options);
-    const meter: CallMeter = {
-      httpRequests: 0,
-      bytesFetched: 0,
-      usefulBytes: 0,
-      cacheHits: 0,
-      spansRequested: 0,
-    };
 
     const keys: bigint[] = [];
     const uniqueKeySet = new Set<bigint>();
@@ -1081,124 +1736,141 @@ export class HexPackReader {
       }
     }
 
-    const opened = await this.ensureOpened(meter, signal);
-    const { header } = opened;
-    const values = new Map<bigint, Uint8Array | null>();
+    return this.runWithStaleRetry(signal, async (bypassCache) => {
+      const meter: CallMeter = {
+        httpRequests: 0,
+        bytesFetched: 0,
+        usefulBytes: 0,
+        cacheHits: 0,
+        spansRequested: 0,
+      };
+      const opened = await this.ensureOpened(meter, signal, bypassCache);
+      const { header } = opened;
+      const values = new Map<bigint, Uint8Array | null>();
 
-    if (keys.length === 0) {
-      return { values, stats: finalizeStats(header.mode, meter, startMs) };
-    }
+      if (keys.length === 0) {
+        return { values, stats: finalizeStats(header.mode, meter, startMs) };
+      }
 
-    if (header.mode === MODE_WHOLE) {
-      const wholeMap = opened.wholeMap!;
-      for (const key of keys) {
-        const val = wholeMap.get(key);
-        if (val !== undefined) {
-          values.set(key, val.slice());
-          meter.usefulBytes += val.byteLength;
-        } else {
-          values.set(key, null);
+      if (header.mode === MODE_WHOLE) {
+        const wholeMap = opened.wholeMap!;
+        for (const key of keys) {
+          const val = wholeMap.get(key);
+          if (val !== undefined) {
+            values.set(key, val.slice());
+            meter.usefulBytes += val.byteLength;
+          } else {
+            values.set(key, null);
+          }
         }
+        return { values, stats: finalizeStats(header.mode, meter, startMs) };
       }
-      return { values, stats: finalizeStats(header.mode, meter, startMs) };
-    }
 
-    // Mode 1: resolve every key through Root (and optional Leaf) directory.
-    const dataHits = await this.resolveKeysToDataSpans(opened, keys, planOpts, meter, signal);
-
-    // Group present keys by unique on-disk payload span (deduplicates fetches & decompression).
-    const spanGroups = new Map<
-      string,
-      { absOffset: number; length: number; keys: bigint[] }
-    >();
-    const rawSpansToFetch: RangeSpan[] = [];
-
-    for (const key of keys) {
-      const entry = dataHits.get(key) ?? null;
-      if (entry === null) {
-        values.set(key, null);
-        continue;
-      }
-      if (entry.length === 0) {
-        values.set(key, new Uint8Array(0));
-        continue;
-      }
-      const absOffset = header.dataOffset + entry.offset;
-      const spanKey = `${absOffset}:${entry.length}`;
-      const group = spanGroups.get(spanKey);
-      if (group) {
-        group.keys.push(key);
-      } else {
-        spanGroups.set(spanKey, { absOffset, length: entry.length, keys: [key] });
-        meter.usefulBytes += entry.length;
-        rawSpansToFetch.push({ offset: absOffset, length: entry.length });
-      }
-    }
-
-    if (rawSpansToFetch.length === 0) {
-      return { values, stats: finalizeStats(header.mode, meter, startMs) };
-    }
-
-    // Partition spans already resident in initialPrefetch/fullArchive vs needing range fetch.
-    const remoteSpans: RangeSpan[] = [];
-    for (const span of rawSpansToFetch) {
-      if (!this.isLocallyCovered(span.offset, span.length)) {
-        remoteSpans.push(span);
-      }
-    }
-
-    const planned = remoteSpans.length > 0 ? planRanges(remoteSpans, planOpts) : [];
-    meter.spansRequested = planned.length;
-
-    const fetchedBuffers = await Promise.all(
-      planned.map(async (span) => {
-        const res = await this.fetchRawSpan(
-          span.offset,
-          span.length,
-          header.totalArchiveBytes,
-          meter,
-          signal,
-        );
-        return { offset: span.offset, bytes: res.bytes };
-      }),
-    );
-
-    const extractOnDiskSlice = (absOffset: number, length: number): Uint8Array => {
-      if (this.fullArchiveBytes !== null) {
-        meter.cacheHits += 1;
-        return this.fullArchiveBytes.subarray(absOffset, absOffset + length);
-      }
-      if (this.initialPrefetch !== null && absOffset + length <= this.initialPrefetch.byteLength) {
-        meter.cacheHits += 1;
-        return this.initialPrefetch.subarray(absOffset, absOffset + length);
-      }
-      const holder = fetchedBuffers.find(
-        (b) => absOffset >= b.offset && absOffset + length <= b.offset + b.bytes.byteLength,
+      // Mode 1: resolve every key through Root (and optional Leaf) directory.
+      const dataHits = await this.resolveKeysToDataSpans(
+        opened,
+        keys,
+        planOpts,
+        meter,
+        signal,
+        bypassCache,
       );
-      if (!holder) {
-        throw new InvalidPackError(
-          `Missing fetched data span [${absOffset}, ${absOffset + length})`,
-        );
-      }
-      return holder.bytes.subarray(absOffset - holder.offset, absOffset - holder.offset + length);
-    };
 
-    await Promise.all(
-      Array.from(spanGroups.values()).map(async (group) => {
-        const onDisk = extractOnDiskSlice(group.absOffset, group.length);
-        const decoded = await decompressBytes(
-          onDisk,
-          header.payloadCompression,
-          this.maxDecompressedBytes,
-          this.codecs,
-        );
-        for (let i = 0; i < group.keys.length; i += 1) {
-          values.set(group.keys[i]!, i === 0 ? decoded : decoded.slice());
+      // Group present keys by unique on-disk payload span (deduplicates fetches & decompression).
+      const spanGroups = new Map<
+        string,
+        { absOffset: number; length: number; keys: bigint[] }
+      >();
+      const rawSpansToFetch: RangeSpan[] = [];
+
+      for (const key of keys) {
+        const entry = dataHits.get(key) ?? null;
+        if (entry === null) {
+          values.set(key, null);
+          continue;
         }
-      }),
-    );
+        if (entry.length === 0) {
+          values.set(key, new Uint8Array(0));
+          continue;
+        }
+        const absOffset = header.dataOffset + entry.offset;
+        const spanKey = `${absOffset}:${entry.length}`;
+        const group = spanGroups.get(spanKey);
+        if (group) {
+          group.keys.push(key);
+        } else {
+          spanGroups.set(spanKey, { absOffset, length: entry.length, keys: [key] });
+          meter.usefulBytes += entry.length;
+          rawSpansToFetch.push({ offset: absOffset, length: entry.length });
+        }
+      }
 
-    return { values, stats: finalizeStats(header.mode, meter, startMs) };
+      if (rawSpansToFetch.length === 0) {
+        return { values, stats: finalizeStats(header.mode, meter, startMs) };
+      }
+
+      // Partition spans already resident in initialPrefetch/fullArchive vs needing range fetch.
+      const remoteSpans: RangeSpan[] = [];
+      for (const span of rawSpansToFetch) {
+        if (!this.isLocallyCovered(span.offset, span.length)) {
+          remoteSpans.push(span);
+        }
+      }
+
+      const planned = remoteSpans.length > 0 ? planRanges(remoteSpans, planOpts) : [];
+      meter.spansRequested = planned.length;
+
+      const fetchedBuffers = await Promise.all(
+        planned.map(async (span) => {
+          const res = await this.fetchRawSpan(
+            span.offset,
+            span.length,
+            header.totalArchiveBytes,
+            meter,
+            signal,
+            bypassCache,
+          );
+          return { offset: span.offset, bytes: res.bytes };
+        }),
+      );
+
+      const extractOnDiskSlice = (absOffset: number, length: number): Uint8Array => {
+        if (this.fullArchiveBytes !== null) {
+          meter.cacheHits += 1;
+          return this.fullArchiveBytes.subarray(absOffset, absOffset + length);
+        }
+        if (this.initialPrefetch !== null && absOffset + length <= this.initialPrefetch.byteLength) {
+          meter.cacheHits += 1;
+          return this.initialPrefetch.subarray(absOffset, absOffset + length);
+        }
+        const holder = fetchedBuffers.find(
+          (b) => absOffset >= b.offset && absOffset + length <= b.offset + b.bytes.byteLength,
+        );
+        if (!holder) {
+          throw new InvalidPackError(
+            `Missing fetched data span [${absOffset}, ${absOffset + length})`,
+          );
+        }
+        return holder.bytes.subarray(absOffset - holder.offset, absOffset - holder.offset + length);
+      };
+
+      await Promise.all(
+        Array.from(spanGroups.values()).map(async (group) => {
+          const onDisk = extractOnDiskSlice(group.absOffset, group.length);
+          const decoded = await decompressBytes(
+            onDisk,
+            header.payloadCompression,
+            this.maxDecompressedBytes,
+            this.codecs,
+          );
+          for (let i = 0; i < group.keys.length; i += 1) {
+            values.set(group.keys[i]!, i === 0 ? decoded : decoded.slice());
+          }
+        }),
+      );
+
+      return { values, stats: finalizeStats(header.mode, meter, startMs) };
+    });
   }
 
   /**

@@ -1,7 +1,7 @@
 {
   "name": "@kviria/hexpack",
-  "version": "0.3.1",
-  "description": "Zero-dependency single-file binary archive and HTTP Range reader for uint64/H3 spatial key-value lookups in TypeScript",
+  "version": "0.5.0",
+  "description": "Zero-dependency single-file binary archive (HPK1) and HTTP Range / R2 reader for uint64/H3 spatial key-value, slice, and range queries in TypeScript",
   "license": "MIT",
   "type": "module",
   "sideEffects": false,
@@ -11,6 +11,7 @@
     "spatial-index",
     "hilbert-curve",
     "http-range",
+    "cloudflare-r2",
     "cloud-native-geo",
     "binary-format",
     "archive",
@@ -20,11 +21,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Kviria/hexpack.git"
+    "url": "git+https://github.com/kviria/hexpack.git"
   },
-  "homepage": "https://github.com/Kviria/hexpack#readme",
+  "homepage": "https://github.com/kviria/hexpack#readme",
   "bugs": {
-    "url": "https://github.com/Kviria/hexpack/issues"
+    "url": "https://github.com/kviria/hexpack/issues"
   },
   "engines": {
     "node": ">=20.0.0"
@@ -62,6 +63,7 @@
     "bin",
     "SPEC.md",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "publishConfig": {

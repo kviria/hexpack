@@ -219,6 +219,55 @@ export function lookupDirectory(
   return key < entry.key + BigInt(entry.runLength) ? entry : null;
 }
 
+/**
+ * Return all directory entries (data runs or leaf pointers) whose covered key interval overlaps
+ * the inclusive `[minKey, maxKey]` range in `O(log N + K)` time.
+ */
+export function findDirectoryRange(
+  entries: readonly DirectoryEntry[],
+  minKey: bigint,
+  maxKey: bigint,
+): DirectoryEntry[] {
+  const n = entries.length;
+  if (n === 0 || minKey > maxKey) return [];
+
+  // Binary search for the largest index `candidate` with `entries[candidate].key <= minKey`.
+  let lo = 0;
+  let hi = n - 1;
+  let candidate = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const midKey = entries[mid]!.key;
+    if (midKey <= minKey) {
+      candidate = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  const out: DirectoryEntry[] = [];
+  const startIdx = candidate >= 0 ? candidate : 0;
+
+  for (let i = startIdx; i < n; i += 1) {
+    const entry = entries[i]!;
+    if (entry.key > maxKey) break;
+    if (entry.runLength === 0) {
+      // Leaf pointer covers keys `[entry.key, nextEntry.key - 1n]` (or up to MAX_UINT64 if last).
+      if (i + 1 === n || entries[i + 1]!.key > minKey) {
+        out.push(entry);
+      }
+    } else {
+      const runEnd = entry.key + BigInt(entry.runLength) - 1n;
+      if (runEnd >= minKey) {
+        out.push(entry);
+      }
+    }
+  }
+
+  return out;
+}
+
 export interface WholeBodyEntry {
   readonly key: bigint;
   readonly value: Uint8Array;

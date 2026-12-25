@@ -11,6 +11,7 @@ export {
   decodeWholeBody,
   encodeDirectory,
   encodeWholeBody,
+  findDirectoryRange,
   lookupDirectory,
   type DecodeDirectoryOptions,
   type WholeBodyEntry,
@@ -37,7 +38,7 @@ export {
 export { formatKeyHex, MAX_UINT64, parseKey } from "./keys.js";
 export { planRanges } from "./planner.js";
 export { HexPackReader } from "./reader.js";
-export { blobSource, bufferSource, fetchSource, parseContentRange } from "./sources.js";
+export { blobSource, bufferSource, fetchSource, parseContentRange, r2Source } from "./sources.js";
 export {
   ARCHIVE_MAGIC,
   ARCHIVE_VERSION,
@@ -70,16 +71,23 @@ export {
   type EtagValidationMode,
   type FetchSourceOptions,
   type GetManyResult,
+  type GetRangeResult,
   type GetResult,
+  type GetSliceResult,
   type HasManyResult,
   type HexPackCacheLike,
   type HexPackHeader,
   type HexPackReaderOptions,
   type KeyInput,
   type KeyKindName,
+  type KeyRangeOptions,
+  type KeyValueEntry,
   type LocateManyResult,
   type LocateResult,
   type PackEntryInput,
+  type R2BucketLike,
+  type R2ObjectBodyLike,
+  type R2SourceOptions,
   type RangePlanOptions,
   type RangeSpan,
   type ReadCallOptions,

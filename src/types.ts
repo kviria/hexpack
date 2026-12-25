@@ -111,6 +111,11 @@ export interface EncodeOptions {
 export interface ByteRangeReadOptions {
   readonly signal?: AbortSignal | undefined;
   readonly ifMatch?: string | undefined;
+  /**
+   * Set to `true` during a `retryOnStale` recovery attempt so custom `ByteSource` / edge-cache
+   * adapters can bypass stale L1/L2 caches and fetch fresh bytes from origin storage.
+   */
+  readonly bypassCache?: boolean | undefined;
 }
 
 export interface ByteRangeResponse {
@@ -158,8 +163,38 @@ export interface GetResult {
   readonly stats: ReadStats;
 }
 
+export interface GetSliceResult {
+  readonly key: bigint;
+  /** Requested payload byte slice (`null` when the key is absent). */
+  readonly value: Uint8Array | null;
+  /** Total uncompressed payload byte length of the entry (`null` when the key is absent). */
+  readonly entryLength: number | null;
+  /** Resolved start byte offset within the entry (`0..entryLength`, `null` when absent). */
+  readonly sliceOffset: number | null;
+  readonly stats: ReadStats;
+}
+
 export interface GetManyResult {
   readonly values: Map<bigint, Uint8Array | null>;
+  readonly stats: ReadStats;
+}
+
+export interface KeyRangeOptions extends ReadCallOptions {
+  /** Maximum number of matching keys/entries to return. Default unlimited (`Infinity`). */
+  readonly limit?: number | undefined;
+  /** Whether `minKey` is inclusive. Default `true`. */
+  readonly includeMin?: boolean | undefined;
+  /** Whether `maxKey` is inclusive. Default `true`. */
+  readonly includeMax?: boolean | undefined;
+}
+
+export interface KeyValueEntry {
+  readonly key: bigint;
+  readonly value: Uint8Array;
+}
+
+export interface GetRangeResult {
+  readonly entries: readonly KeyValueEntry[];
   readonly stats: ReadStats;
 }
 
@@ -221,6 +256,33 @@ export interface FetchSourceOptions {
   readonly conditionalRequests?: boolean | undefined;
 }
 
+/** Minimal structural shape of a Cloudflare R2 object body (requires zero external type packages). */
+export interface R2ObjectBodyLike {
+  readonly size?: number | undefined;
+  readonly etag?: string | undefined;
+  readonly httpEtag?: string | undefined;
+  arrayBuffer?: (() => Promise<ArrayBuffer>) | undefined;
+}
+
+/** Minimal structural shape of a Cloudflare R2 bucket binding (requires zero external type packages). */
+export interface R2BucketLike {
+  get(
+    key: string,
+    options?: {
+      readonly range?: { readonly offset: number; readonly length: number } | undefined;
+      readonly onlyIf?: { readonly etagMatches?: string | undefined } | undefined;
+    },
+  ): Promise<R2ObjectBodyLike | null>;
+}
+
+export interface R2SourceOptions {
+  /**
+   * Forward `ifMatch` to R2's native `onlyIf: { etagMatches }` precondition check.
+   * Default `false` (validates response `httpEtag`/`etag` via `HexPackReader`'s `etagValidation`).
+   */
+  readonly conditionalRequests?: boolean | undefined;
+}
+
 export interface HexPackCacheLike {
   readonly store: {
     get(key: string): unknown;
@@ -246,6 +308,12 @@ export interface HexPackReaderOptions {
   /** Namespace key inside `cache` when sharing one `HexPackCache` across multiple archives. */
   readonly cacheKey?: string | undefined;
   /**
+   * Persist the immutable `[0, prefetchBytes)` initial prefix buffer inside `cache` (under
+   * `${cacheKey}\0prefix`) so subsequent per-request readers reuse already-fetched metadata,
+   * leaf directories, and prefix-resident payloads with zero redundant Range GETs. Default `false`.
+   */
+  readonly cachePrefix?: boolean | undefined;
+  /**
    * Deduplicate concurrent in-flight header/directory fetches within this reader (`SharedPromiseCache`).
    * Default `true` (ideal for browsers and Node.js). Set `false` in request-isolated edge runtimes
    * where concurrent requests must not await each other's I/O promises.
@@ -257,7 +325,15 @@ export interface HexPackReaderOptions {
   readonly etagValidation?: EtagValidationMode | undefined;
   /** Send `If-Match` header on follow-up range reads when source supports it. Default `false`. */
   readonly conditionalRequests?: boolean | undefined;
-  /** Default range coalescing options for `getMany` and `streamMany`. */
+  /**
+   * Automatically recover once from `StalePackError` by resetting this reader's cached state
+   * (including its namespace in any shared `HexPackCache`), invoking `onStale`, and retrying the
+   * operation once with `bypassCache: true`. Default `false`.
+   */
+  readonly retryOnStale?: boolean | undefined;
+  /** Optional hook invoked before the 1-shot `retryOnStale` retry (e.g. to purge external edge caches or log). */
+  readonly onStale?: ((error: unknown) => void | Promise<void>) | undefined;
+  /** Default range coalescing options for `getMany`, `getRange`, and `streamMany`. */
   readonly rangePlan?: RangePlanOptions | undefined;
   /** Optional custom compression codecs (e.g. `zstd`). */
   readonly codecs?: CompressionCodecRegistry | undefined;

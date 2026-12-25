@@ -4,6 +4,8 @@ import type {
   ByteRangeResponse,
   ByteSource,
   FetchSourceOptions,
+  R2BucketLike,
+  R2SourceOptions,
 } from "./types.js";
 
 const CONTENT_RANGE_RE = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i;
@@ -222,6 +224,67 @@ export function fetchSource(url: string | URL, options?: FetchSourceOptions): By
         `Unexpected HTTP status ${response.status} fetching range bytes=${offset}-${offset + length - 1} from ${targetUrl}`,
         response.status,
       );
+    },
+  };
+}
+
+/**
+ * Zero-dependency structural `ByteSource` adapter for Cloudflare R2 (`R2Bucket.get` with ranged reads).
+ * Throws `NetworkError(404)` when the object is absent and `StalePackError` when a conditional
+ * `onlyIf.etagMatches` precondition returns a body-less `R2Object`.
+ */
+export function r2Source(
+  bucket: R2BucketLike,
+  key: string,
+  options?: R2SourceOptions,
+): ByteSource {
+  const conditionalRequests = options?.conditionalRequests ?? false;
+
+  return {
+    async read(offset, length, readOpts?: ByteRangeReadOptions): Promise<ByteRangeResponse> {
+      validateRangeArgs(offset, length);
+      if (readOpts?.signal?.aborted) {
+        throw readOpts.signal.reason instanceof Error
+          ? readOpts.signal.reason
+          : new Error("The operation was aborted");
+      }
+
+      const obj = await bucket.get(key, {
+        range: { offset, length },
+        ...(conditionalRequests && readOpts?.ifMatch
+          ? { onlyIf: { etagMatches: readOpts.ifMatch } }
+          : {}),
+      });
+
+      if (!obj) {
+        throw new NetworkError(`R2 object not found: ${key}`, 404);
+      }
+
+      const etag =
+        typeof obj.httpEtag === "string"
+          ? obj.httpEtag
+          : typeof obj.etag === "string"
+            ? obj.etag
+            : undefined;
+
+      // R2 returns a body-less R2Object (missing `arrayBuffer`) when an `onlyIf` precondition fails.
+      if (typeof obj.arrayBuffer !== "function") {
+        throw new StalePackError(
+          `R2 object precondition failed (ETag mismatch) for ${key}`,
+          readOpts?.ifMatch,
+          etag,
+        );
+      }
+
+      const bytes = new Uint8Array(await obj.arrayBuffer());
+      const totalLength =
+        typeof obj.size === "number" && Number.isFinite(obj.size) ? obj.size : undefined;
+      return {
+        bytes,
+        ...(totalLength !== undefined ? { totalLength } : {}),
+        ...(etag !== undefined ? { etag } : {}),
+        fullArchive: offset === 0 && totalLength !== undefined && bytes.byteLength === totalLength,
+      };
     },
   };
 }

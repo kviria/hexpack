@@ -96,17 +96,20 @@ const pack = HexPackReader.fromUrl("https://cdn.example.com/region.hpk", {
   maxDecompressedBytes: 16 * 1024 * 1024,
 });
 
-// Single key lookup
+// Single key lookup & uncompressed nested sub-range / footer read (Mode 0 & Mode 1)
 const { value, stats } = await pack.get("8928308280fffff");
+const tail = await pack.getSuffix("8928308280fffff", 64);     // last 64 bytes (0 full-entry download)
+const slice = await pack.getSlice("8928308280fffff", 128, 64); // [128, 192) with strict ETag check
 
-// Directory-only existence checks, byte-span location & key enumeration (0 Data Section reads)
+// Directory-only existence checks, byte-span location & ordered key-range scans (0 Data Section reads)
 const exists = await pack.has("8928308280fffff");
 const presence = await pack.hasMany(["8928308280fffff", "8928308280bffff"]);
 const { location } = await pack.locate("8928308280fffff"); // { offset, length, payloadCompression, etag }
 const located = await pack.locateMany(["8928308280fffff", "8928308280bffff"]);
-for await (const key of pack.keys()) {
-  // Strictly ascending uint64 keys without fetching any payloads
+for await (const key of pack.keysInRange("892830828000000", "892830828ffffff", { limit: 100 })) {
+  // O(log N) binary search over Root/Leaf directories; skips out-of-range leaves completely
 }
+const ranged = await pack.getRange("892830828000000", "892830828ffffff", { limit: 50 });
 
 // Batched spatial neighborhood lookup (automatically coalesces nearby spans)
 const batch = await pack.getMany(
@@ -121,15 +124,10 @@ for await (const { key, value: payload } of pack.streamMany(largeKeyList)) {
   if (payload) processCell(key, payload);
 }
 
-// Recover cleanly if the remote archive was replaced mid-session
-try {
-  await pack.get("8928308280fffff");
-} catch (err) {
-  if (err instanceof StalePackError) {
-    pack.reset();
-    await pack.get("8928308280fffff");
-  }
-}
+// Or enable automatic 1-shot recovery if the remote archive is hot-swapped mid-request:
+const resilient = HexPackReader.fromUrl("https://cdn.example.com/region.hpk", {
+  retryOnStale: true,
+});
 ```
 
 ### 3. Local Files, Browser Blobs & Custom `ByteSource`
@@ -165,15 +163,17 @@ const customSource: ByteSource = {
   },
 };
 
-// Request-isolated edge workers: share pure-data directories across requests with zero shared I/O promises
+// Request-isolated edge workers (Cloudflare Workers + R2): share pure-data directories &
+// [0, prefetchBytes) prefix bytes across requests with zero shared I/O promises + 1-shot stale healing
 import { HexPackCache } from "@kviria/hexpack";
-const sharedDirCache = new HexPackCache(4 * 1024 * 1024);
+const sharedDirCache = new HexPackCache(12 * 1024 * 1024);
 
-export async function handleRequest(bucket: MyBucket, key: string, cells: string[]) {
-  const reader = HexPackReader.fromSource(myBucketSource(bucket, key), {
+export async function handleRequest(bucket: R2Bucket, key: string, cells: string[]) {
+  const reader = HexPackReader.fromR2(bucket, key, {
     cache: sharedDirCache,
-    cacheKey: key,
+    cachePrefix: true,
     deduplicateInFlight: false,
+    retryOnStale: true,
   });
   return reader.getMany(cells);
 }
