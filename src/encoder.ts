@@ -16,6 +16,9 @@ import {
   HEADER_BYTES,
   MODE_INDEXED,
   MODE_WHOLE,
+  type CompressionCodecRegistry,
+  type CompressionId,
+  type CompressionName,
   type DirectoryEntry,
   type EncodeOptions,
   type HexPackHeader,
@@ -102,6 +105,210 @@ function isAsyncIterable<T>(
     Symbol.asyncIterator in input &&
     typeof (input as AsyncIterable<T>)[Symbol.asyncIterator] === "function"
   );
+}
+
+export interface EncodedMetadataSection {
+  readonly metadataBytes: Uint8Array;
+  readonly metadataOffset: number;
+  readonly metadataCrc32: number;
+}
+
+/** Internal helper shared by `encodePackSections` and Node.js spooled `writePackFile`. */
+export async function encodeMetadataSection(
+  metadata: unknown,
+  internalCompression: CompressionName,
+  codecs?: CompressionCodecRegistry,
+): Promise<EncodedMetadataSection> {
+  let metadataBytes: Uint8Array = EMPTY_BYTES;
+  if (metadata !== undefined) {
+    let rawMeta: Uint8Array;
+    if (metadata instanceof Uint8Array) {
+      rawMeta = metadata;
+    } else {
+      const json = JSON.stringify(metadata);
+      if (typeof json !== "string") {
+        throw new HexPackError(
+          "INVALID_ARGUMENT",
+          "Metadata must be JSON-serializable or a Uint8Array",
+        );
+      }
+      rawMeta = TEXT_ENCODER.encode(json);
+    }
+    metadataBytes = await compressBytes(rawMeta, internalCompression, codecs);
+  }
+  const metadataOffset = metadataBytes.byteLength > 0 ? HEADER_BYTES : 0;
+  const metadataCrc32 = metadataBytes.byteLength > 0 ? crc32(metadataBytes) : 0;
+  return { metadataBytes, metadataOffset, metadataCrc32 };
+}
+
+export interface IndexedArchivePrefix {
+  readonly header: HexPackHeader;
+  readonly headerBytes: Uint8Array;
+  readonly metadataBytes: Uint8Array;
+  readonly rootDirBytes: Uint8Array;
+  readonly leafDirsBytes: Uint8Array;
+  readonly totalArchiveBytes: number;
+}
+
+/**
+ * Internal helper shared by `encodePackSections` and Node.js spooled `writePackFile` to build
+ * the key-sorted RLE directory, optional 2-level Leaf Directories, and 96-byte HPK1 Mode-1 Header.
+ */
+export async function buildIndexedArchivePrefix(params: {
+  readonly sortedKeys: readonly bigint[];
+  readonly entryToUnique: Uint32Array;
+  readonly uniquePhysicalOffset: Float64Array;
+  readonly uniquePhysicalLength: Uint32Array;
+  readonly dataLength: number;
+  readonly uniqueCount: number;
+  readonly allHaveCoords: boolean;
+  readonly actuallyDeduplicated: boolean;
+  readonly internalCompression: CompressionName;
+  readonly internalCompressionId: CompressionId;
+  readonly payloadCompressionId: CompressionId;
+  readonly keyKind: number;
+  readonly rootDirBudgetBytes: number;
+  readonly leafTargetEntries: number;
+  readonly codecs?: CompressionCodecRegistry | undefined;
+  readonly metadata: EncodedMetadataSection;
+}): Promise<IndexedArchivePrefix> {
+  const {
+    sortedKeys,
+    entryToUnique,
+    uniquePhysicalOffset,
+    uniquePhysicalLength,
+    dataLength,
+    uniqueCount,
+    allHaveCoords,
+    actuallyDeduplicated,
+    internalCompression,
+    internalCompressionId,
+    payloadCompressionId,
+    keyKind,
+    rootDirBudgetBytes,
+    leafTargetEntries,
+    codecs,
+    metadata,
+  } = params;
+
+  const entryCount = sortedKeys.length;
+
+  // Build key-sorted Mode 1 directory entries with consecutive-key RLE coalescing.
+  const dirEntries: Array<{ key: bigint; offset: number; length: number; runLength: number }> = [];
+  for (let i = 0; i < entryCount; i += 1) {
+    const key = sortedKeys[i]!;
+    const uIdx = entryToUnique[i]!;
+    const offset = uniquePhysicalOffset[uIdx]!;
+    const length = uniquePhysicalLength[uIdx]!;
+    const prev = dirEntries.length > 0 ? dirEntries[dirEntries.length - 1] : undefined;
+    if (
+      prev !== undefined &&
+      prev.key + BigInt(prev.runLength) === key &&
+      prev.offset === offset &&
+      prev.length === length
+    ) {
+      prev.runLength += 1;
+    } else {
+      dirEntries.push({ key, offset, length, runLength: 1 });
+    }
+  }
+
+  // Encode 1-level Root Directory first; automatically promote to 2-level Root + Leaf if > budget.
+  let rootDirBytes = await compressBytes(encodeDirectory(dirEntries), internalCompression, codecs);
+  let leafDirsBytes: Uint8Array = EMPTY_BYTES;
+  let hasLeafDirs = false;
+
+  if (rootDirBytes.byteLength > rootDirBudgetBytes && dirEntries.length > 2) {
+    let chunkSize = Math.max(2, Math.min(leafTargetEntries, Math.ceil(dirEntries.length / 2)));
+
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const leafChunks: DirectoryEntry[][] = [];
+      for (let i = 0; i < dirEntries.length; i += chunkSize) {
+        leafChunks.push(dirEntries.slice(i, i + chunkSize));
+      }
+
+      const compressedLeaves = new Array<Uint8Array>(leafChunks.length);
+      for (let start = 0; start < leafChunks.length; start += COMPRESS_BATCH_SIZE) {
+        const end = Math.min(leafChunks.length, start + COMPRESS_BATCH_SIZE);
+        const batch = leafChunks.slice(start, end);
+        const res = await Promise.all(
+          batch.map((chunk) => compressBytes(encodeDirectory(chunk), internalCompression, codecs)),
+        );
+        for (let j = 0; j < res.length; j += 1) {
+          compressedLeaves[start + j] = res[j]!;
+        }
+      }
+
+      const rootPointers: DirectoryEntry[] = [];
+      let leafCursor = 0;
+      for (let i = 0; i < leafChunks.length; i += 1) {
+        const leafBin = compressedLeaves[i]!;
+        rootPointers.push({
+          key: leafChunks[i]![0]!.key,
+          offset: leafCursor,
+          length: leafBin.byteLength,
+          runLength: 0,
+        });
+        leafCursor += leafBin.byteLength;
+      }
+
+      const candidateRoot = await compressBytes(
+        encodeDirectory(rootPointers),
+        internalCompression,
+        codecs,
+      );
+      rootDirBytes = candidateRoot;
+      leafDirsBytes = concatSegments(compressedLeaves);
+      hasLeafDirs = true;
+
+      if (candidateRoot.byteLength <= rootDirBudgetBytes || leafChunks.length <= 2) {
+        break;
+      }
+      chunkSize *= 2;
+    }
+  }
+
+  let flags = 0;
+  if (allHaveCoords) flags |= FLAG_CLUSTERED;
+  if (actuallyDeduplicated) flags |= FLAG_DEDUPLICATED;
+  if (hasLeafDirs) flags |= FLAG_HAS_LEAF_DIRS;
+
+  const rootDirOffset = HEADER_BYTES + metadata.metadataBytes.byteLength;
+  const leafDirsOffset = hasLeafDirs ? rootDirOffset + rootDirBytes.byteLength : 0;
+  const dataOffset =
+    dataLength > 0 ? rootDirOffset + rootDirBytes.byteLength + leafDirsBytes.byteLength : 0;
+  const totalArchiveBytes =
+    rootDirOffset + rootDirBytes.byteLength + leafDirsBytes.byteLength + dataLength;
+
+  const headerBytes = encodeHeader({
+    mode: MODE_INDEXED,
+    flags,
+    internalCompressionId,
+    payloadCompressionId,
+    keyKind,
+    entryCount,
+    uniquePayloadCount: uniqueCount,
+    metadataOffset: metadata.metadataOffset,
+    metadataLength: metadata.metadataBytes.byteLength,
+    rootDirOffset,
+    rootDirLength: rootDirBytes.byteLength,
+    leafDirsOffset,
+    leafDirsLength: leafDirsBytes.byteLength,
+    dataOffset,
+    dataLength,
+    totalArchiveBytes,
+    rootDirCrc32: crc32(rootDirBytes),
+    metadataCrc32: metadata.metadataCrc32,
+  });
+
+  return {
+    header: decodeHeader(headerBytes),
+    headerBytes,
+    metadataBytes: metadata.metadataBytes,
+    rootDirBytes,
+    leafDirsBytes,
+    totalArchiveBytes,
+  };
 }
 
 /**
@@ -203,25 +410,8 @@ export async function encodePackSections(
   }
 
   // Optional Metadata section (compressed with internalCompression).
-  let metadataBytes: Uint8Array = EMPTY_BYTES;
-  if (options?.metadata !== undefined) {
-    let rawMeta: Uint8Array;
-    if (options.metadata instanceof Uint8Array) {
-      rawMeta = options.metadata;
-    } else {
-      const json = JSON.stringify(options.metadata);
-      if (typeof json !== "string") {
-        throw new HexPackError(
-          "INVALID_ARGUMENT",
-          "Metadata must be JSON-serializable or a Uint8Array",
-        );
-      }
-      rawMeta = TEXT_ENCODER.encode(json);
-    }
-    metadataBytes = await compressBytes(rawMeta, internalCompression, codecs);
-  }
-  const metadataOffset = metadataBytes.byteLength > 0 ? HEADER_BYTES : 0;
-  const metadataCrc32 = metadataBytes.byteLength > 0 ? crc32(metadataBytes) : 0;
+  const metadata = await encodeMetadataSection(options?.metadata, internalCompression, codecs);
+  const { metadataBytes, metadataOffset, metadataCrc32 } = metadata;
 
   // Empty archive is always encoded as Mode 0.
   if (entryCount === 0) {
@@ -436,122 +626,28 @@ export async function encodePackSections(
     dataLength += blob.byteLength;
   }
 
-  // Build key-sorted Mode 1 directory entries with consecutive-key RLE coalescing.
-  const dirEntries: Array<{ key: bigint; offset: number; length: number; runLength: number }> = [];
-  for (let i = 0; i < entryCount; i += 1) {
-    const key = sortedKeys[i]!;
-    const uIdx = entryToUnique[i]!;
-    const offset = uniquePhysicalOffset[uIdx]!;
-    const length = uniquePhysicalLength[uIdx]!;
-    const prev = dirEntries.length > 0 ? dirEntries[dirEntries.length - 1] : undefined;
-    if (
-      prev !== undefined &&
-      prev.key + BigInt(prev.runLength) === key &&
-      prev.offset === offset &&
-      prev.length === length
-    ) {
-      prev.runLength += 1;
-    } else {
-      dirEntries.push({ key, offset, length, runLength: 1 });
-    }
-  }
-
-  // Encode 1-level Root Directory first; automatically promote to 2-level Root + Leaf if > budget.
-  let rootDirBytes = await compressBytes(encodeDirectory(dirEntries), internalCompression, codecs);
-  let leafDirsBytes: Uint8Array = EMPTY_BYTES;
-  let hasLeafDirs = false;
-
-  if (rootDirBytes.byteLength > rootDirBudgetBytes && dirEntries.length > 2) {
-    let chunkSize = Math.max(2, Math.min(leafTargetEntries, Math.ceil(dirEntries.length / 2)));
-
-    for (let attempt = 0; attempt < 8; attempt += 1) {
-      const leafChunks: DirectoryEntry[][] = [];
-      for (let i = 0; i < dirEntries.length; i += chunkSize) {
-        leafChunks.push(dirEntries.slice(i, i + chunkSize));
-      }
-
-      const compressedLeaves = new Array<Uint8Array>(leafChunks.length);
-      for (let start = 0; start < leafChunks.length; start += COMPRESS_BATCH_SIZE) {
-        const end = Math.min(leafChunks.length, start + COMPRESS_BATCH_SIZE);
-        const batch = leafChunks.slice(start, end);
-        const res = await Promise.all(
-          batch.map((chunk) => compressBytes(encodeDirectory(chunk), internalCompression, codecs)),
-        );
-        for (let j = 0; j < res.length; j += 1) {
-          compressedLeaves[start + j] = res[j]!;
-        }
-      }
-
-      const rootPointers: DirectoryEntry[] = [];
-      let leafCursor = 0;
-      for (let i = 0; i < leafChunks.length; i += 1) {
-        const leafBin = compressedLeaves[i]!;
-        rootPointers.push({
-          key: leafChunks[i]![0]!.key,
-          offset: leafCursor,
-          length: leafBin.byteLength,
-          runLength: 0,
-        });
-        leafCursor += leafBin.byteLength;
-      }
-
-      const candidateRoot = await compressBytes(
-        encodeDirectory(rootPointers),
-        internalCompression,
-        codecs,
-      );
-      rootDirBytes = candidateRoot;
-      leafDirsBytes = concatSegments(compressedLeaves);
-      hasLeafDirs = true;
-
-      if (candidateRoot.byteLength <= rootDirBudgetBytes || leafChunks.length <= 2) {
-        break;
-      }
-      chunkSize *= 2;
-    }
-  }
-
-  let flags = 0;
-  if (allHaveCoords) flags |= FLAG_CLUSTERED;
-  if (actuallyDeduplicated) flags |= FLAG_DEDUPLICATED;
-  if (hasLeafDirs) flags |= FLAG_HAS_LEAF_DIRS;
-
-  const rootDirOffset = HEADER_BYTES + metadataBytes.byteLength;
-  const leafDirsOffset = hasLeafDirs ? rootDirOffset + rootDirBytes.byteLength : 0;
-  const dataOffset =
-    dataLength > 0 ? rootDirOffset + rootDirBytes.byteLength + leafDirsBytes.byteLength : 0;
-  const totalArchiveBytes =
-    rootDirOffset + rootDirBytes.byteLength + leafDirsBytes.byteLength + dataLength;
-
-  const headerBytes = encodeHeader({
-    mode: MODE_INDEXED,
-    flags,
+  const prefix = await buildIndexedArchivePrefix({
+    sortedKeys,
+    entryToUnique,
+    uniquePhysicalOffset,
+    uniquePhysicalLength,
+    dataLength,
+    uniqueCount,
+    allHaveCoords,
+    actuallyDeduplicated,
+    internalCompression,
     internalCompressionId,
     payloadCompressionId,
     keyKind,
-    entryCount,
-    uniquePayloadCount: uniqueCount,
-    metadataOffset,
-    metadataLength: metadataBytes.byteLength,
-    rootDirOffset,
-    rootDirLength: rootDirBytes.byteLength,
-    leafDirsOffset,
-    leafDirsLength: leafDirsBytes.byteLength,
-    dataOffset,
-    dataLength,
-    totalArchiveBytes,
-    rootDirCrc32: crc32(rootDirBytes),
-    metadataCrc32,
+    rootDirBudgetBytes,
+    leafTargetEntries,
+    codecs,
+    metadata,
   });
 
   return {
-    header: decodeHeader(headerBytes),
-    headerBytes,
-    metadataBytes,
-    rootDirBytes,
-    leafDirsBytes,
+    ...prefix,
     dataBlobs: compressedBlobs,
-    totalArchiveBytes,
   };
 }
 

@@ -148,6 +148,9 @@ export function fetchSource(url: string | URL, options?: FetchSourceOptions): By
       if (readOpts?.signal !== undefined) {
         init.signal = readOpts.signal;
       }
+      if (readOpts?.bypassCache === true) {
+        init.cache = "reload";
+      }
 
       let response: Response;
       try {
@@ -155,11 +158,33 @@ export function fetchSource(url: string | URL, options?: FetchSourceOptions): By
       } catch (err) {
         if (err instanceof Error && err.name === "AbortError") throw err;
         if (readOpts?.signal?.aborted) throw err;
-        throw new NetworkError(
-          `HTTP fetch failed for ${targetUrl}: ${err instanceof Error ? err.message : String(err)}`,
-          undefined,
-          { cause: err },
-        );
+        // Edge runtimes (e.g. older workerd compat dates) may reject `RequestInit.cache = "reload"`.
+        if (
+          init.cache !== undefined &&
+          err instanceof TypeError &&
+          /cache/i.test(err.message)
+        ) {
+          const fallbackInit: RequestInit = { method: "GET", headers };
+          if (credentials !== undefined) fallbackInit.credentials = credentials;
+          if (readOpts?.signal !== undefined) fallbackInit.signal = readOpts.signal;
+          try {
+            response = await fetchFn(targetUrl, fallbackInit);
+          } catch (fallbackErr) {
+            if (fallbackErr instanceof Error && fallbackErr.name === "AbortError") throw fallbackErr;
+            if (readOpts?.signal?.aborted) throw fallbackErr;
+            throw new NetworkError(
+              `HTTP fetch failed for ${targetUrl}: ${fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)}`,
+              undefined,
+              { cause: fallbackErr },
+            );
+          }
+        } else {
+          throw new NetworkError(
+            `HTTP fetch failed for ${targetUrl}: ${err instanceof Error ? err.message : String(err)}`,
+            undefined,
+            { cause: err },
+          );
+        }
       }
 
       const etag = response.headers.get("etag") ?? undefined;

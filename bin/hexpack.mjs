@@ -80,6 +80,7 @@ async function cmdInspect(filePath, asJson) {
     console.log(`Entries:      ${header.entryCount.toLocaleString()} logical / ${header.uniquePayloadCount.toLocaleString()} unique (${dedupPct}% dedup)`);
     console.log(`Compression:  internal=${header.internalCompression}, payload=${header.payloadCompression}`);
     console.log(`Total size:   ${formatBytes(header.totalArchiveBytes)} (${header.totalArchiveBytes} B)`);
+    console.log(`Dir prefetch: >= ${formatBytes(header.directoryEndOffset)} (${header.directoryEndOffset} B for 1-GET dir)`);
     console.log(`Sections:`);
     console.log(`  header      0 .. 96 (96 B, crc32=0x${header.headerCrc32.toString(16).padStart(8, "0")})`);
     if (header.metadataLength > 0) {

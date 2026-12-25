@@ -96,10 +96,15 @@ const pack = HexPackReader.fromUrl("https://cdn.example.com/region.hpk", {
   maxDecompressedBytes: 16 * 1024 * 1024,
 });
 
-// Single key lookup & uncompressed nested sub-range / footer read (Mode 0 & Mode 1)
+// Single & batched uncompressed nested sub-range / footer reads (Mode 0 & Mode 1)
 const { value, stats } = await pack.get("8928308280fffff");
 const tail = await pack.getSuffix("8928308280fffff", 64);     // last 64 bytes (0 full-entry download)
 const slice = await pack.getSlice("8928308280fffff", 128, 64); // [128, 192) with strict ETag check
+const tails = await pack.getSuffixMany(["8928308280fffff", "8928308280bffff"], 64);
+const slices = await pack.getSliceMany([
+  { key: "8928308280fffff", offset: 0, length: 64 },
+  { key: "8928308280fffff", offset: -64, length: 64 },
+]);
 
 // Directory-only existence checks, byte-span location & ordered key-range scans (0 Data Section reads)
 const exists = await pack.has("8928308280fffff");
@@ -136,11 +141,12 @@ const resilient = HexPackReader.fromUrl("https://cdn.example.com/region.hpk", {
 import { HexPackReader, type ByteSource } from "@kviria/hexpack";
 import { fileSource, writePackFile } from "@kviria/hexpack/node";
 
-// Stream large archives directly to disk (1 MiB write buffer; supports precompressed blobs & AsyncIterable)
+// Stream large multi-GB archives directly to disk (spills payloads past 32 MiB to a temp spool file)
 const header = await writePackFile("./region.hpk", entryStream, {
   keyKind: "h3",
   payloadCompression: "gzip",
 });
+// Exact byte size needed for 1-GET cold directory prefetch: header.directoryEndOffset
 
 // Node.js positioned pread (never loads whole archive into RAM)
 const src = fileSource("./region.hpk");

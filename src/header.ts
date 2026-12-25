@@ -268,6 +268,16 @@ export function decodeHeader(bytes: Uint8Array): HexPackHeader {
     }
   }
 
+  const directoryEndOffset =
+    mode === MODE_WHOLE
+      ? totalArchiveBytes
+      : Math.max(
+          HEADER_BYTES,
+          metadataLength > 0 ? metadataOffset + metadataLength : 0,
+          rootDirOffset + rootDirLength,
+          leafDirsLength > 0 ? leafDirsOffset + leafDirsLength : 0,
+        );
+
   return {
     magic: ARCHIVE_MAGIC,
     version,
@@ -293,6 +303,7 @@ export function decodeHeader(bytes: Uint8Array): HexPackHeader {
     dataOffset,
     dataLength,
     totalArchiveBytes,
+    directoryEndOffset,
     rootDirCrc32,
     metadataCrc32,
     headerCrc32,

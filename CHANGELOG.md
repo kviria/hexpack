@@ -2,6 +2,13 @@
 
 All notable changes to `@kviria/hexpack` are documented in this file.
 
+## 0.6.0
+
+- **Batched sub-range & footer reads (`getSliceMany`, `getSuffixMany`):** Read multiple disjoint slices across one or many uncompressed entries in a single coalesced `planRanges()` pass (preserving request order, reusing `initialPrefetch`, isolating caller buffers, and supporting strict `ETag` verification + `retryOnStale` identically across Mode 0 and Mode 1).
+- **Disk-spooled low-RAM writer (`NodeWriteOptions.spoolThresholdBytes`, `tempDir`):** `writePackFile()` and `writePackHandle()` automatically spill compressed unique payloads to a transient disk spool file once unique payload bytes exceed `32 MiB` (default), keeping V8 heap bounded for multi-gigabyte archives while producing bit-for-bit identical `HPK1` v1 output to `encodePack()`.
+- **1-GET directory prefetch offset (`header.directoryEndOffset`):** Exposed on `HexPackHeader` and printed by `hexpack inspect` so callers can configure exact `prefetchBytes` without hand-computing section bounds.
+- **Stale-recovery hardening:** Added 1-shot `retryOnStale` recovery to `keys()` and `streamMany()` (snapshot-safe: retries only before the first yield, throws `StalePackError` if replaced mid-stream) and wired `bypassCache: true` in `fetchSource()` to `RequestInit.cache = "reload"` with zero extra CORS preflight headers and graceful fallback on runtimes that reject `RequestInit.cache`.
+
 ## 0.5.0
 
 - **Sub-range payload access (`getSlice`, `getSuffix`):** Read exact `[offset, offset + length)` slices or trailing footers (`offset < 0` / `getSuffix`) from uncompressed entries identically across Mode 0 and Mode 1, reusing `initialPrefetch` when covered and enforcing strict `ETag` consistency automatically.

@@ -52,6 +52,12 @@ export interface HexPackHeader {
   readonly dataOffset: number;
   readonly dataLength: number;
   readonly totalArchiveBytes: number;
+  /**
+   * Byte offset immediately following all header, metadata, and directory sections
+   * (`totalArchiveBytes` in Mode 0; `max(HEADER_BYTES, metadataEnd, rootDirEnd, leafDirsEnd)` in Mode 1).
+   * Setting `prefetchBytes >= directoryEndOffset` guarantees all directory lookups complete in 1 cold GET.
+   */
+  readonly directoryEndOffset: number;
   readonly rootDirCrc32: number;
   readonly metadataCrc32: number;
   readonly headerCrc32: number;
@@ -171,6 +177,30 @@ export interface GetSliceResult {
   readonly entryLength: number | null;
   /** Resolved start byte offset within the entry (`0..entryLength`, `null` when absent). */
   readonly sliceOffset: number | null;
+  readonly stats: ReadStats;
+}
+
+export interface SliceRequest {
+  readonly key: KeyInput;
+  /** Byte offset inside the uncompressed entry (`< 0` counts backward from entry end). */
+  readonly offset: number;
+  /** Maximum number of bytes to read (`>= 0`). */
+  readonly length: number;
+}
+
+export interface SliceEntry {
+  readonly key: bigint;
+  /** Requested payload byte slice (`null` when the key is absent). */
+  readonly value: Uint8Array | null;
+  /** Total uncompressed payload byte length of the entry (`null` when the key is absent). */
+  readonly entryLength: number | null;
+  /** Resolved start byte offset within the entry (`0..entryLength`, `null` when absent). */
+  readonly sliceOffset: number | null;
+}
+
+export interface GetSliceManyResult {
+  /** Slices in the exact order of the input requests (supports multiple disjoint slices per key). */
+  readonly slices: readonly SliceEntry[];
   readonly stats: ReadStats;
 }
 
