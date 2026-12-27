@@ -70,6 +70,22 @@ export class ByteLruCache<V> {
     this.evictionCount = 0;
   }
 
+  delete(key: string): boolean {
+    const existing = this.map.get(key);
+    if (!existing) return false;
+    this.map.delete(key);
+    this.totalBytes -= existing.bytes;
+    return true;
+  }
+
+  deleteIf(key: string, predicate: (value: V) => boolean): boolean {
+    const existing = this.map.get(key);
+    if (!existing || !predicate(existing.value)) return false;
+    this.map.delete(key);
+    this.totalBytes -= existing.bytes;
+    return true;
+  }
+
   deletePrefix(prefix: string): void {
     for (const [key, entry] of this.map) {
       if (key.startsWith(prefix)) {
@@ -171,6 +187,20 @@ export class SharedPromiseCache<V> {
 
   set(key: string, value: V, bytes: number): void {
     this.lru.set(key, value, bytes);
+  }
+
+  delete(key: string): boolean {
+    const removed = this.lru.delete(key);
+    const flight = this.inFlight.get(key);
+    if (flight) {
+      flight.controller.abort();
+      this.inFlight.delete(key);
+    }
+    return removed;
+  }
+
+  deleteIf(key: string, predicate: (value: V) => boolean): boolean {
+    return this.lru.deleteIf(key, predicate);
   }
 
   deletePrefix(prefix: string): void {

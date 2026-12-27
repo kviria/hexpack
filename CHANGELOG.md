@@ -2,6 +2,11 @@
 
 All notable changes to `@kviria/hexpack` are documented in this file.
 
+## 0.6.1
+
+- **Bounded touching-span coalescing (`planRanges`):** Enforced `maxSpanBytes` during Pass 1 touching-span collapse (`cur.offset === prev.end`) so contiguous multi-gigabyte payload scans (including `reader.verify({ deep: true })`) never coalesce beyond `maxSpanBytes` (`<= 8 MiB`).
+- **Version-aware directory & prefix cache isolation:** Keyed cached leaf directories and cross-request `[0, prefetchBytes)` buffers by archive version `(etag, totalArchiveBytes, rootDirCrc32)` and scoped stale-retry cache eviction to the stale version only, preventing cross-version leaf contamination and concurrent cache thrashing during in-place archive replacement.
+
 ## 0.6.0
 
 - **Batched sub-range & footer reads (`getSliceMany`, `getSuffixMany`):** Read multiple disjoint slices across one or many uncompressed entries in a single coalesced `planRanges()` pass (preserving request order, reusing `initialPrefetch`, isolating caller buffers, and supporting strict `ETag` verification + `retryOnStale` identically across Mode 0 and Mode 1).

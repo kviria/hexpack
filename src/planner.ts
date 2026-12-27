@@ -51,13 +51,16 @@ export function planRanges(
 
   sorted.sort((a, b) => a.offset - b.offset || b.end - a.end);
 
-  // Pass 1: collapse identical, overlapping, and touching spans (0 gap).
+  // Pass 1: collapse identical and overlapping spans, and merge touching spans (0 gap)
+  // only while combined length stays within maxSpanBytes (prevents unbounded reads in verify/batch).
   const collapsed: MutableSpan[] = [sorted[0]!];
   for (let i = 1; i < sorted.length; i += 1) {
     const cur = sorted[i]!;
     const prev = collapsed[collapsed.length - 1]!;
-    if (cur.offset <= prev.end) {
+    if (cur.offset < prev.end) {
       if (cur.end > prev.end) prev.end = cur.end;
+    } else if (cur.offset === prev.end && cur.end - prev.offset <= maxSpanBytes) {
+      prev.end = cur.end;
     } else {
       collapsed.push(cur);
     }

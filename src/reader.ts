@@ -57,6 +57,11 @@ interface OpenedArchive {
   readonly rootDir: readonly DirectoryEntry[] | null;
   readonly wholeMap: ReadonlyMap<bigint, Uint8Array> | null;
   readonly etag: string | undefined;
+  readonly version: string;
+}
+
+function archiveVersionTag(header: HexPackHeader, etag: string | undefined): string {
+  return `${etag ?? ""}\0${header.totalArchiveBytes}:${header.rootDirCrc32.toString(16)}`;
 }
 
 interface CachedPrefixBuffer {
@@ -157,6 +162,7 @@ export class HexPackReader {
   private readonly externalPrefixStore: ByteLruCache<CachedPrefixBuffer> | null;
 
   private etag: string | undefined;
+  private activeVersion: string | null = null;
   private fullArchiveBytes: Uint8Array | null = null;
   private initialPrefetch: Uint8Array | null = null;
   private rawMetadataLoaded = false;
@@ -273,6 +279,28 @@ export class HexPackReader {
     this.leafCache.deletePrefix(this.cachePrefix);
     this.externalPrefixStore?.deletePrefix(this.cachePrefix);
     this.etag = undefined;
+    this.activeVersion = null;
+    this.fullArchiveBytes = null;
+    this.initialPrefetch = null;
+    this.rawMetadataLoaded = false;
+    this.cachedRawMetadata = null;
+  }
+
+  /**
+   * Version-isolated stale reset: evicts only the stale archive version from shared caches
+   * so a concurrent reader that already reloaded a newer version keeps its warm entries intact.
+   */
+  private resetStaleVersion(): void {
+    const staleVersion = this.activeVersion;
+    if (staleVersion !== null) {
+      this.openCache.deleteIf(this.openCacheKey(), (opened) => opened.version === staleVersion);
+      this.leafCache.deletePrefix(`${this.cachePrefix}leaf:${staleVersion}:`);
+      this.externalPrefixStore?.delete(this.prefixCacheKey(staleVersion));
+    } else {
+      this.openCache.delete(this.openCacheKey());
+    }
+    this.etag = undefined;
+    this.activeVersion = null;
     this.fullArchiveBytes = null;
     this.initialPrefetch = null;
     this.rawMetadataLoaded = false;
@@ -287,12 +315,12 @@ export class HexPackReader {
     return `${this.cachePrefix}open`;
   }
 
-  private prefixCacheKey(): string {
-    return `${this.cachePrefix}prefix`;
+  private prefixCacheKey(version: string): string {
+    return `${this.cachePrefix}prefix:${version}`;
   }
 
-  private leafCacheKey(offset: number, length: number): string {
-    return `${this.cachePrefix}leaf:${offset}:${length}`;
+  private leafCacheKey(version: string, offset: number, length: number): string {
+    return `${this.cachePrefix}leaf:${version}:${offset}:${length}`;
   }
 
   private async runWithStaleRetry<T>(
@@ -310,7 +338,7 @@ export class HexPackReader {
           ? signal.reason
           : new Error("The operation was aborted");
       }
-      this.reset();
+      this.resetStaleVersion();
       if (this.onStale) {
         await this.onStale(err);
       }
@@ -573,9 +601,10 @@ export class HexPackReader {
         );
 
         let opened: OpenedArchive;
+        const version = archiveVersionTag(header, localEtag);
         if (header.mode === MODE_WHOLE) {
           const wholeMap = decodeWholeBody(decompressedRoot, header);
-          opened = { header, rootDir: null, wholeMap, etag: localEtag };
+          opened = { header, rootDir: null, wholeMap, etag: localEtag, version };
         } else {
           const rootDir = decodeDirectory(decompressedRoot, {
             allowLeafPointers: header.hasLeafDirs,
@@ -583,11 +612,12 @@ export class HexPackReader {
             dataLength: header.dataLength,
             payloadCompressionId: header.payloadCompressionId,
           });
-          opened = { header, rootDir, wholeMap: null, etag: localEtag };
+          opened = { header, rootDir, wholeMap: null, etag: localEtag, version };
         }
 
         // Atomic commit ONLY after full validation & decode succeeded.
         this.etag = localEtag;
+        this.activeVersion = version;
         this.fullArchiveBytes = localFull;
         this.initialPrefetch = localPrefetch;
         bootHttpRequests = localRequests;
@@ -597,7 +627,7 @@ export class HexPackReader {
           const prefixBytes = localFull ?? localPrefetch;
           if (prefixBytes !== null) {
             this.externalPrefixStore.set(
-              this.prefixCacheKey(),
+              this.prefixCacheKey(version),
               { bytes: prefixBytes, etag: localEtag, fullArchive: localFull !== null },
               prefixBytes.byteLength,
             );
@@ -613,9 +643,12 @@ export class HexPackReader {
       signal,
     );
 
-    if (this.etag === undefined && value.etag !== undefined) {
+    if (this.etag !== undefined && value.etag !== undefined) {
+      this.verifyEtag(value.etag);
+    } else if (this.etag === undefined && value.etag !== undefined) {
       this.etag = value.etag;
     }
+    this.activeVersion = value.version;
 
     if (fromCache) {
       meter.cacheHits += 1;
@@ -625,7 +658,7 @@ export class HexPackReader {
         this.fullArchiveBytes === null &&
         this.initialPrefetch === null
       ) {
-        const cachedPrefix = this.externalPrefixStore.get(this.prefixCacheKey());
+        const cachedPrefix = this.externalPrefixStore.get(this.prefixCacheKey(value.version));
         if (cachedPrefix) {
           const etagMatches =
             this.etagValidation === "ignore" ||
@@ -740,6 +773,7 @@ export class HexPackReader {
 
   private async resolveLeafDirectories(
     header: HexPackHeader,
+    version: string,
     leafPointers: readonly DirectoryEntry[],
     planOpts: RangePlanOptions,
     meter: CallMeter,
@@ -753,7 +787,7 @@ export class HexPackReader {
     // strictly one hit or miss and singleflight deduplicates concurrent callers when enabled.
     if (leafPointers.length === 1) {
       const ptr = leafPointers[0]!;
-      const cacheKey = this.leafCacheKey(ptr.offset, ptr.length);
+      const cacheKey = this.leafCacheKey(version, ptr.offset, ptr.length);
       const absOffset = header.leafDirsOffset + ptr.offset;
       let leafReqs = 0;
       let leafBytes = 0;
@@ -807,7 +841,7 @@ export class HexPackReader {
     const seen = new Set<string>();
 
     for (const ptr of leafPointers) {
-      const cacheKey = this.leafCacheKey(ptr.offset, ptr.length);
+      const cacheKey = this.leafCacheKey(version, ptr.offset, ptr.length);
       if (seen.has(cacheKey)) continue;
       seen.add(cacheKey);
       const cached = this.leafCache.peek(cacheKey);
@@ -941,6 +975,7 @@ export class HexPackReader {
     if (leafLookups.length > 0) {
       const leafMap = await this.resolveLeafDirectories(
         opened.header,
+        opened.version,
         leafLookups.map((l) => l.leafPtr),
         planOpts,
         meter,
@@ -948,7 +983,7 @@ export class HexPackReader {
         bypassCache,
       );
       for (const { key, leafPtr } of leafLookups) {
-        const cacheKey = this.leafCacheKey(leafPtr.offset, leafPtr.length);
+        const cacheKey = this.leafCacheKey(opened.version, leafPtr.offset, leafPtr.length);
         const leafEntries = leafMap.get(cacheKey);
         const hit = leafEntries ? lookupDirectory(leafEntries, key) : null;
         out.set(key, hit && hit.runLength > 0 ? hit : null);
@@ -1166,6 +1201,7 @@ export class HexPackReader {
         }
         const leafMap = await reader.resolveLeafDirectories(
           header,
+          opened.version,
           batch,
           planOpts,
           meter,
@@ -1173,7 +1209,7 @@ export class HexPackReader {
           bypassCache,
         );
         for (const ptr of batch) {
-          const cacheKey = reader.leafCacheKey(ptr.offset, ptr.length);
+          const cacheKey = reader.leafCacheKey(opened.version, ptr.offset, ptr.length);
           const leafEntries = leafMap.get(cacheKey);
           if (!leafEntries) continue;
           for (const le of leafEntries) {
@@ -1225,7 +1261,7 @@ export class HexPackReader {
           ? signal.reason
           : new Error("The operation was aborted");
       }
-      this.reset();
+      this.resetStaleVersion();
       if (this.onStale) {
         await this.onStale(err);
       }
@@ -1301,6 +1337,7 @@ export class HexPackReader {
         }
         const leafMap = await reader.resolveLeafDirectories(
           header,
+          opened.version,
           batch,
           planOpts,
           meter,
@@ -1308,7 +1345,7 @@ export class HexPackReader {
           bypassCache,
         );
         for (const ptr of batch) {
-          const cacheKey = reader.leafCacheKey(ptr.offset, ptr.length);
+          const cacheKey = reader.leafCacheKey(opened.version, ptr.offset, ptr.length);
           const leafEntries = leafMap.get(cacheKey);
           if (!leafEntries) continue;
           const matching = findDirectoryRange(leafEntries, lo, hi);
@@ -1373,7 +1410,7 @@ export class HexPackReader {
           ? signal.reason
           : new Error("The operation was aborted");
       }
-      this.reset();
+      this.resetStaleVersion();
       if (this.onStale) {
         await this.onStale(err);
       }
@@ -1434,6 +1471,7 @@ export class HexPackReader {
         if (batch.length === 0 || matchedPairs.length >= limit) return;
         const leafMap = await this.resolveLeafDirectories(
           header,
+          opened.version,
           batch,
           planOpts,
           meter,
@@ -1441,7 +1479,7 @@ export class HexPackReader {
           bypassCache,
         );
         for (const ptr of batch) {
-          const cacheKey = this.leafCacheKey(ptr.offset, ptr.length);
+          const cacheKey = this.leafCacheKey(opened.version, ptr.offset, ptr.length);
           const leafEntries = leafMap.get(cacheKey);
           if (!leafEntries) continue;
           for (const le of findDirectoryRange(leafEntries, lo, hi)) {
@@ -2263,7 +2301,7 @@ export class HexPackReader {
           ? signal.reason
           : new Error("The operation was aborted");
       }
-      this.reset();
+      this.resetStaleVersion();
       if (this.onStale) {
         await this.onStale(err);
       }
