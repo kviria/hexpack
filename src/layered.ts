@@ -192,6 +192,11 @@ export class LayeredHexPackReader {
     return res.value !== null && !res.deleted;
   }
 
+  async hasBytes(keyInput: BytesKeyInput, options?: ReadCallOptions): Promise<boolean> {
+    const res = await this.getBytes(keyInput, options);
+    return res.value !== null && !res.deleted;
+  }
+
   async getBytes(keyInput: BytesKeyInput, options?: ReadCallOptions): Promise<LayeredGetBytesResult> {
     const startMs = nowMs();
     const key = normalizeBytesKey(keyInput);
@@ -274,18 +279,39 @@ export class LayeredHexPackReader {
   ): Promise<LayeredScanPrefixResult> {
     const startMs = nowMs();
     const acc = { layersChecked: 0, httpRequests: 0, bytesFetched: 0, usefulBytes: 0, cacheHits: 0, filterRejections: 0 };
-    const limit = options?.limit ?? Number.POSITIVE_INFINITY;
+    const rawLimit = options?.limit;
+    if (rawLimit !== undefined && (!Number.isFinite(rawLimit) || rawLimit < 0 || !Number.isInteger(rawLimit))) {
+      throw new HexPackError("INVALID_ARGUMENT", `limit must be a non-negative integer, got ${rawLimit}`);
+    }
+    const limit = rawLimit ?? Number.POSITIVE_INFINITY;
+    if (limit === 0) {
+      return { entries: [], stats: { ...acc, durationMs: 0 } };
+    }
 
-    // Fetch per-layer matches with tombstones enabled so newer tombstones suppress older keys.
-    // Note: if limit is finite, we fetch without early truncation across layers that might get
-    // shadowed/deleted, unless there is only 1 layer.
-    const perLayerLimit = this.layers.length === 1 ? limit : undefined;
+    // For a single layer, no older layer exists to shadow, so exclude tombstones directly so they
+    // never consume `limit` slots. For multi-layer finite limits, bound layer `i` strictly by
+    // `limit + sum_{j <= i} header_j.tombstoneCount` (exact upper bound avoiding full-base scans).
+    const includeTombstones = this.layers.length > 1;
+    let layerLimits: ReadonlyArray<number | undefined>;
+    if (!Number.isFinite(limit)) {
+      layerLimits = this.layers.map(() => undefined);
+    } else if (this.layers.length === 1) {
+      layerLimits = [limit];
+    } else {
+      const headers = await Promise.all(this.layers.map((l) => l.getHeader(options?.signal)));
+      let tombSum = 0;
+      layerLimits = headers.map((h) => {
+        tombSum += h.tombstoneCount;
+        return limit + tombSum;
+      });
+    }
+
     const layerLists = await Promise.all(
-      this.layers.map(async (layer) => {
+      this.layers.map(async (layer, idx) => {
         const res = await layer.scanPrefixWithTombstones(prefixInput, {
           ...options,
-          limit: perLayerLimit,
-          includeTombstones: true,
+          limit: layerLimits[idx],
+          includeTombstones,
         });
         addStats(acc, res.stats);
         return res.entries;
@@ -343,15 +369,36 @@ export class LayeredHexPackReader {
   ): Promise<LayeredGetRangeResult> {
     const startMs = nowMs();
     const acc = { layersChecked: 0, httpRequests: 0, bytesFetched: 0, usefulBytes: 0, cacheHits: 0, filterRejections: 0 };
-    const limit = options?.limit ?? Number.POSITIVE_INFINITY;
-    const perLayerLimit = this.layers.length === 1 ? limit : undefined;
+    const rawLimit = options?.limit;
+    if (rawLimit !== undefined && (!Number.isFinite(rawLimit) || rawLimit < 0 || !Number.isInteger(rawLimit))) {
+      throw new HexPackError("INVALID_ARGUMENT", `limit must be a non-negative integer, got ${rawLimit}`);
+    }
+    const limit = rawLimit ?? Number.POSITIVE_INFINITY;
+    if (limit === 0) {
+      return { entries: [], stats: { ...acc, durationMs: 0 } };
+    }
+
+    const includeTombstones = this.layers.length > 1;
+    let layerLimits: ReadonlyArray<number | undefined>;
+    if (!Number.isFinite(limit)) {
+      layerLimits = this.layers.map(() => undefined);
+    } else if (this.layers.length === 1) {
+      layerLimits = [limit];
+    } else {
+      const headers = await Promise.all(this.layers.map((l) => l.getHeader(options?.signal)));
+      let tombSum = 0;
+      layerLimits = headers.map((h) => {
+        tombSum += h.tombstoneCount;
+        return limit + tombSum;
+      });
+    }
 
     const layerLists = await Promise.all(
-      this.layers.map(async (layer) => {
+      this.layers.map(async (layer, idx) => {
         const res = await layer.getRangeU64WithTombstones(minKeyInput, maxKeyInput, {
           ...options,
-          limit: perLayerLimit,
-          includeTombstones: true,
+          limit: layerLimits[idx],
+          includeTombstones,
         });
         addStats(acc, res.stats);
         return res.entries;

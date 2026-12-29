@@ -113,7 +113,6 @@ export {
   type GetBytesResult,
   type GetManyBytesResult,
   type GetManyV2Result,
-  type GetRangeBytesOptions,
   type GetV2Result,
   type HeaderV2WriteFields,
   type HexPackV2Header,

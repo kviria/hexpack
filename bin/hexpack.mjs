@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { resolve } from "node:path";
-import { formatKeyHex, HexPackReader, HexPackV2Reader } from "../dist/esm/index.js";
+import { formatKeyHex, HexPackV2Reader } from "../dist/esm/index.js";
 import { fileSource } from "../dist/esm/node.js";
 
 const DIFF_SAMPLE_LIMIT = 10;
@@ -34,12 +34,6 @@ function printUsage() {
       "  hexpack --help",
     ].join("\n"),
   );
-}
-
-async function openFileReader(filePath) {
-  const source = fileSource(resolve(filePath));
-  const reader = HexPackReader.fromSource(source);
-  return { source, reader };
 }
 
 async function openFileReaderV2(filePath) {
@@ -151,19 +145,43 @@ async function cmdVerify(filePath, deep, asJson) {
 }
 
 async function cmdDiff(fileA, fileB, checkContent, asJson) {
-  const openA = await openFileReader(fileA);
-  const openB = await openFileReader(fileB);
+  const openA = await openFileReaderV2(fileA);
+  const openB = await openFileReaderV2(fileB);
   try {
     const [headerA, headerB] = await Promise.all([
       openA.reader.getHeader(),
       openB.reader.getHeader(),
     ]);
+    if (headerA.keyModeId !== headerB.keyModeId) {
+      throw new Error(
+        `Cannot diff archives with mismatched key modes (${headerA.keyMode} vs ${headerB.keyMode})`,
+      );
+    }
 
-    const iterA = openA.reader.keys();
-    const iterB = openB.reader.keys();
-    let nextA = await iterA.next();
-    let nextB = await iterB.next();
+    const dumpA = await openA.reader.readAllEntriesRaw();
+    const dumpB = await openB.reader.readAllEntriesRaw();
+    const isBytes = headerA.keyModeId === 1;
+    const dec = new TextDecoder();
 
+    const listA = isBytes
+      ? (dumpA.bytesEntries ?? []).filter((e) => !e.tombstone)
+      : (dumpA.u64Entries ?? []).filter((e) => !e.tombstone);
+    const listB = isBytes
+      ? (dumpB.bytesEntries ?? []).filter((e) => !e.tombstone)
+      : (dumpB.u64Entries ?? []).filter((e) => !e.tombstone);
+
+    const cmpKeys = (a, b) => {
+      if (!isBytes) return a < b ? -1 : a > b ? 1 : 0;
+      const n = Math.min(a.byteLength, b.byteLength);
+      for (let i = 0; i < n; i += 1) {
+        if (a[i] !== b[i]) return a[i] - b[i];
+      }
+      return a.byteLength - b.byteLength;
+    };
+    const fmtKey = (k) => (isBytes ? dec.decode(k) : formatKeyHex(k));
+
+    let ia = 0;
+    let ib = 0;
     let added = 0;
     let removed = 0;
     let common = 0;
@@ -176,52 +194,66 @@ async function cmdDiff(fileA, fileB, checkContent, asJson) {
 
     const flushContentBatch = async () => {
       if (commonBatch.length === 0) return;
-      const [resA, resB] = await Promise.all([
-        openA.reader.getMany(commonBatch),
-        openB.reader.getMany(commonBatch),
-      ]);
-      for (const k of commonBatch) {
-        const valA = resA.values.get(k) ?? null;
-        const valB = resB.values.get(k) ?? null;
-        if (bytesEqual(valA, valB)) {
-          unchanged += 1;
-        } else {
-          modified += 1;
-          if (sampleModified.length < DIFF_SAMPLE_LIMIT) {
-            sampleModified.push(formatKeyHex(k));
+      if (isBytes) {
+        const [resA, resB] = await Promise.all([
+          openA.reader.getManyBytes(commonBatch),
+          openB.reader.getManyBytes(commonBatch),
+        ]);
+        for (let i = 0; i < commonBatch.length; i += 1) {
+          const valA = resA.results[i]?.value ?? null;
+          const valB = resB.results[i]?.value ?? null;
+          if (bytesEqual(valA, valB)) unchanged += 1;
+          else {
+            modified += 1;
+            if (sampleModified.length < DIFF_SAMPLE_LIMIT) sampleModified.push(fmtKey(commonBatch[i]));
+          }
+        }
+      } else {
+        const [resA, resB] = await Promise.all([
+          openA.reader.getMany(commonBatch),
+          openB.reader.getMany(commonBatch),
+        ]);
+        for (const k of commonBatch) {
+          const valA = resA.values.get(k) ?? null;
+          const valB = resB.values.get(k) ?? null;
+          if (bytesEqual(valA, valB)) unchanged += 1;
+          else {
+            modified += 1;
+            if (sampleModified.length < DIFF_SAMPLE_LIMIT) sampleModified.push(fmtKey(k));
           }
         }
       }
       commonBatch = [];
     };
 
-    while (!nextA.done || !nextB.done) {
-      if (nextA.done) {
+    while (ia < listA.length || ib < listB.length) {
+      if (ia >= listA.length) {
         added += 1;
-        if (sampleAdded.length < DIFF_SAMPLE_LIMIT) sampleAdded.push(formatKeyHex(nextB.value));
-        nextB = await iterB.next();
-      } else if (nextB.done) {
+        if (sampleAdded.length < DIFF_SAMPLE_LIMIT) sampleAdded.push(fmtKey(listB[ib].key));
+        ib += 1;
+      } else if (ib >= listB.length) {
         removed += 1;
-        if (sampleRemoved.length < DIFF_SAMPLE_LIMIT) sampleRemoved.push(formatKeyHex(nextA.value));
-        nextA = await iterA.next();
-      } else if (nextA.value < nextB.value) {
-        removed += 1;
-        if (sampleRemoved.length < DIFF_SAMPLE_LIMIT) sampleRemoved.push(formatKeyHex(nextA.value));
-        nextA = await iterA.next();
-      } else if (nextB.value < nextA.value) {
-        added += 1;
-        if (sampleAdded.length < DIFF_SAMPLE_LIMIT) sampleAdded.push(formatKeyHex(nextB.value));
-        nextB = await iterB.next();
+        if (sampleRemoved.length < DIFF_SAMPLE_LIMIT) sampleRemoved.push(fmtKey(listA[ia].key));
+        ia += 1;
       } else {
-        common += 1;
-        if (checkContent) {
-          commonBatch.push(nextA.value);
-          if (commonBatch.length >= DIFF_CONTENT_BATCH) {
-            await flushContentBatch();
+        const c = cmpKeys(listA[ia].key, listB[ib].key);
+        if (c < 0) {
+          removed += 1;
+          if (sampleRemoved.length < DIFF_SAMPLE_LIMIT) sampleRemoved.push(fmtKey(listA[ia].key));
+          ia += 1;
+        } else if (c > 0) {
+          added += 1;
+          if (sampleAdded.length < DIFF_SAMPLE_LIMIT) sampleAdded.push(fmtKey(listB[ib].key));
+          ib += 1;
+        } else {
+          common += 1;
+          if (checkContent) {
+            commonBatch.push(listA[ia].key);
+            if (commonBatch.length >= DIFF_CONTENT_BATCH) await flushContentBatch();
           }
+          ia += 1;
+          ib += 1;
         }
-        nextA = await iterA.next();
-        nextB = await iterB.next();
       }
     }
 

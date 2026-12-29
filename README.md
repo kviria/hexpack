@@ -1,6 +1,6 @@
 # @kviria/hexpack
 
-Zero-dependency single-file binary archive format (`HPK1` v1), encoder, HTTP Range reader, and CLI inspector for discrete `uint64` / H3 / S2 / Quadkey spatial key-value lookups in TypeScript.
+Zero-dependency single-file binary archive format (`HPK1` v1 + `HPK2` v2), encoder, HTTP Range reader, layered overlay engine, zero-recompress splicer, serverless IVF vector index, and CLI inspector for discrete `uint64` (H3 / S2 / Quadkey) and UTF-8/byte string key-value lookups in TypeScript.
 
 Built on pure Web Standards (`CompressionStream`, `DecompressionStream`, `fetch`, `Uint8Array`, `BigInt`) with zero native addons or WebAssembly (`11.0 KiB` minified+gzipped reader bundle) — verified in **Node.js `>= 20`**, **modern browsers**, and **request-isolated edge workers**, and compatible with any Web-Standard JavaScript runtime.
 
@@ -215,6 +215,18 @@ Measured with `npm run bench` on **Node.js `v24.22.3`**.
 | **Mode 0** (`200` JSON cells) | `0.93 KiB` | `3.0 ms` | **1 GET** | `0.42 ms` / `1.09 ms` (cold 19-cell) |
 | **Mode 1 2-Level** (`25,000` cells; Root `0.16 KiB`, Leaves `60.9 KiB`) | `807.1 KiB` | `112.9 ms` | **3 GETs** | `0.011 ms` / `0.630 ms` (warm) |
 | **Precompressed gzip** (`5,000` cells, `precompressed: true`) | `382.2 KiB` | `19.2 ms` (`20.3×` vs raw `389.1 ms`) | **2 GETs** | — |
+
+---
+
+## `HPK2` v2 Engine (`v0.7.0+` — 100% Backward Compatible with `HPK1`)
+
+`HPK2` adds five capabilities over `HPK1` while keeping `HexPackV2Reader` 100% able to read existing `HPK1` archives automatically:
+
+- **Embedded Binary Fuse8 Filter (`KeyFilter`):** Stored uncompressed right after Metadata (`~9.04 bits/key`, `0%` false negatives, `~0.39%` false positives) for `0`-GET negative misses on sparse archives and delta overlays.
+- **Native Prefix-Compressed Byte / UTF-8 Keys (`keyMode: "bytes"`):** SSTable-style restart-interval directories with `getBytes()`, `getManyBytes()`, and ordered `scanPrefix()`.
+- **Deletion Tombstones & Stateless Layered Overlays (`openLayeredPack([delta, base])`):** Apply monthly deltas and tombstones on top of immutable `HPK1` or `HPK2` base archives with zero rewrites.
+- **Zero-Recompress Incremental Compaction (`splicePack` / `splicePackFile`):** Copy untouched compressed payload blobs verbatim without decompression or recompression.
+- **Serverless Filtered IVF Vector Search (`encodeIVFPack` / `searchIVF`):** Co-locate `int8` or SimHash binary vectors and 64-bit attribute bitflags inside `HPK2` for `1–3` Range GET vector + bitflag search on edge workers.
 
 ---
 

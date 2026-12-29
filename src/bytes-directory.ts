@@ -1,4 +1,4 @@
-import { InvalidPackError } from "./errors.js";
+import { HexPackError, InvalidPackError } from "./errors.js";
 import { ByteReader, ByteWriter } from "./varint.js";
 
 const TEXT_ENCODER = new TextEncoder();
@@ -9,7 +9,7 @@ export type BytesKeyInput = Uint8Array | string;
 export function normalizeBytesKey(key: BytesKeyInput): Uint8Array {
   if (key instanceof Uint8Array) return key;
   if (typeof key === "string") return TEXT_ENCODER.encode(key);
-  throw new InvalidPackError("Byte key must be a Uint8Array or UTF-8 string");
+  throw new HexPackError("INVALID_ARGUMENT", "Byte key must be a Uint8Array or UTF-8 string");
 }
 
 /** Lexicographical unsigned byte comparison (`< 0`, `0`, `> 0`). */
@@ -114,7 +114,7 @@ export function encodeBytesDirectory(
   const blockFlags = (anyLeaf ? 1 : 0) | (anyTombstone ? 2 : 0);
   w.u8(blockFlags);
 
-  const bitsetBytes = (n + 7) >>> 3;
+  const bitsetBytes = Math.ceil(n / 8);
   if (anyLeaf) {
     const leafBits = new Uint8Array(bitsetBytes);
     for (let i = 0; i < n; i += 1) {
@@ -206,7 +206,7 @@ export function decodeBytesDirectory(
   }
 
   // Every entry needs at least 4 bytes (shared, suffixLen, length, offset).
-  const bitsetBytes = (count + 7) >>> 3;
+  const bitsetBytes = Math.ceil(count / 8);
   const minRequired = (anyLeaf ? bitsetBytes : 0) + (anyTombstone ? bitsetBytes : 0) + count * 4;
   if (minRequired > r.remaining) {
     throw new InvalidPackError(
@@ -222,6 +222,9 @@ export function decodeBytesDirectory(
   const isTomb = (i: number): boolean =>
     tombBits !== null && (tombBits[i >>> 3]! & (1 << (i & 7))) !== 0;
 
+  // Guard against quadratic prefix-expansion RAM bombs from crafted restartInterval / shared counts.
+  const maxDecodedKeyBytes = Math.max(4 * 1024 * 1024, bytes.byteLength * 32);
+  let totalDecodedKeyBytes = 0;
   const keys = new Array<Uint8Array>(count);
   let prevKey: Uint8Array = new Uint8Array(0);
   for (let i = 0; i < count; i += 1) {
@@ -237,6 +240,12 @@ export function decodeBytesDirectory(
     }
     if (suffixLen > r.remaining) {
       throw new InvalidPackError(`Byte directory key ${i} suffix truncated`);
+    }
+    totalDecodedKeyBytes += shared + suffixLen;
+    if (totalDecodedKeyBytes > maxDecodedKeyBytes) {
+      throw new InvalidPackError(
+        `Decoded byte directory keys exceed expansion limit (${totalDecodedKeyBytes} > ${maxDecodedKeyBytes} bytes)`,
+      );
     }
     const suffix = r.slice(suffixLen);
     const full = new Uint8Array(shared + suffixLen);
@@ -425,7 +434,7 @@ export function encodeBytesWholeBody(
   if (n === 0) return w.finish();
 
   if (hasTombstones) {
-    const tombBits = new Uint8Array((n + 7) >>> 3);
+    const tombBits = new Uint8Array(Math.ceil(n / 8));
     for (let i = 0; i < n; i += 1) {
       if (sortedEntries[i]!.tombstone) tombBits[i >>> 3]! |= 1 << (i & 7);
     }
@@ -497,10 +506,19 @@ export function decodeBytesWholeBody(
     return [];
   }
 
-  const tombBits = hasTombstones ? r.slice((count + 7) >>> 3) : null;
+  const bitsetBytes = hasTombstones ? Math.ceil(count / 8) : 0;
+  // Each entry requires at least 3 bytes (shared, suffixLen, length/index) + optional tombstone bitset.
+  if (bitsetBytes + count * 3 > r.remaining) {
+    throw new InvalidPackError(
+      `Mode 0 byte body entryCount (${count}) exceeds buffer capacity (${r.remaining} bytes)`,
+    );
+  }
+  const tombBits = hasTombstones ? r.slice(bitsetBytes) : null;
   const isTomb = (i: number): boolean =>
     tombBits !== null && (tombBits[i >>> 3]! & (1 << (i & 7))) !== 0;
 
+  const maxDecodedKeyBytes = Math.max(4 * 1024 * 1024, bytes.byteLength * 32);
+  let totalDecodedKeyBytes = 0;
   const keys = new Array<Uint8Array>(count);
   let prevKey: Uint8Array = new Uint8Array(0);
   for (let i = 0; i < count; i += 1) {
@@ -508,6 +526,12 @@ export function decodeBytesWholeBody(
     const suffixLen = r.varint();
     if (shared > prevKey.byteLength || suffixLen > r.remaining) {
       throw new InvalidPackError(`Corrupt Mode 0 byte key at entry ${i}`);
+    }
+    totalDecodedKeyBytes += shared + suffixLen;
+    if (totalDecodedKeyBytes > maxDecodedKeyBytes) {
+      throw new InvalidPackError(
+        `Decoded Mode 0 byte keys exceed expansion limit (${totalDecodedKeyBytes} > ${maxDecodedKeyBytes} bytes)`,
+      );
     }
     const suffix = r.slice(suffixLen);
     const full = new Uint8Array(shared + suffixLen);
@@ -553,6 +577,11 @@ export function decodeBytesWholeBody(
     if (uniqueCount !== expectedUniqueCount) {
       throw new InvalidPackError(
         `Mode 0 uniquePayloadCount (${uniqueCount}) does not match header (${expectedUniqueCount})`,
+      );
+    }
+    if (uniqueCount > r.remaining) {
+      throw new InvalidPackError(
+        `Mode 0 uniquePayloadCount (${uniqueCount}) exceeds remaining buffer (${r.remaining} bytes)`,
       );
     }
     const uniqueLengths = new Array<number>(uniqueCount);

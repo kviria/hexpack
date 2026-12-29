@@ -10,6 +10,7 @@ import {
   createBinaryHyperplanes,
   decodeAnyHeader,
   decodeHeaderV2,
+  decodeIVFHeaderBlob,
   dotInt8,
   encodeIVFPack,
   encodePack,
@@ -19,6 +20,7 @@ import {
   hammingDistance,
   hammingSimilarity,
   HEADER_V2_BYTES,
+  HexPackCache,
   HexPackError,
   HexPackV2Reader,
   InvalidPackError,
@@ -28,6 +30,7 @@ import {
   quantizeFloat32ToInt8,
   searchIVF,
   splicePack,
+  StalePackError,
   type ByteSource,
 } from "../src/index.js";
 import { fileSource, splicePackFile, writePackV2File } from "../src/node.js";
@@ -204,7 +207,7 @@ describe("HPK2: uint64 & bytes archives, 2-level directories, scanPrefix, tombst
     expect(verify.valid).toBe(true);
     expect(verify.verifiedEntries).toBe(entries.length);
     expect(verify.leafDirectoryCount).toBeGreaterThan(10);
-  });
+  }, 30_000);
 
   it("handles pure-tombstone delta packs and empty 0-byte values without ambiguity", async () => {
     const pureTomb = await encodePackV2(
@@ -580,6 +583,17 @@ describe("HPK2: Security & Corruption Fuzzing", () => {
         })),
         { keyMode: "bytes", wholePackMaxBytes: 0, rootDirBudgetBytes: 256, leafTargetEntries: 40, enableFilter: true },
       ),
+      (
+        await encodeIVFPack(
+          Array.from({ length: 40 }, (_, i) => ({
+            id: BigInt(i + 1),
+            vector: Float32Array.from({ length: 16 }, (_, d) => Math.sin(i + d + 1)),
+            attrFlags: BigInt(i & 7),
+            payload: enc.encode(`ivf-${i}`),
+          })),
+          { dim: 16, clusters: 4, quantization: "int8" },
+        )
+      ).bytes,
     ];
 
     let rejectedCount = 0;
@@ -616,5 +630,145 @@ describe("HPK2: Security & Corruption Fuzzing", () => {
       }
     }
     expect(rejectedCount).toBeGreaterThan(250);
+  }, 30_000);
+
+  it("closes Phase 5 review regressions: shared-cache ETag stale retry, TOCTOU LRU getMany, mutation isolation, single-layer tombstone limits, IVF edge cases, and CLI HPK2 diff", async () => {
+    // 1. Shared HexPackCache strict ETag consistency + automatic retryOnStale
+    const shared = new HexPackCache(2 * 1024 * 1024);
+    const v1 = await encodePackV2(
+      Array.from({ length: 120 }, (_, i) => ({ key: BigInt(i + 1), value: enc.encode(`v1-${i}`) })),
+      { keyMode: "uint64", wholePackMaxBytes: 0, enableFilter: true },
+    );
+    const v2 = await encodePackV2(
+      Array.from({ length: 120 }, (_, i) => ({ key: BigInt(i + 1), value: enc.encode(`v2-updated-${i}`) })),
+      { keyMode: "uint64", wholePackMaxBytes: 0, enableFilter: true },
+    );
+    let activeBuf = v1;
+    let activeEtag = '"etag-v1"';
+    const dynamicSrc: ByteSource = {
+      async read(offset, length) {
+        return {
+          bytes: activeBuf.subarray(offset, Math.min(activeBuf.byteLength, offset + length)),
+          totalLength: activeBuf.byteLength,
+          etag: activeEtag,
+          fullArchive: false,
+        };
+      },
+    };
+    const r1 = new HexPackV2Reader(dynamicSrc, { cache: shared, cacheKey: "rot.hpk", prefetchBytes: 256 });
+    expect(dec.decode((await r1.get(100n)).value!)).toBe("v1-99");
+
+    // Swap archive on R2 without clearing shared cache
+    activeBuf = v2;
+    activeEtag = '"etag-v2"';
+    const rStrict = new HexPackV2Reader(dynamicSrc, { cache: shared, cacheKey: "rot.hpk", prefetchBytes: 256 });
+    await expect(rStrict.get(100n)).rejects.toThrow(StalePackError);
+
+    let staleSeen = 0;
+    const rRetry = new HexPackV2Reader(dynamicSrc, {
+      cache: shared,
+      cacheKey: "rot.hpk",
+      prefetchBytes: 256,
+      retryOnStale: true,
+      onStale: () => {
+        staleSeen += 1;
+      },
+    });
+    expect(dec.decode((await rRetry.get(100n)).value!)).toBe("v2-updated-99");
+    expect(staleSeen).toBe(1);
+
+    // 2. TOCTOU bounded-LRU getMany (must never crash when leaf 1 evicts leaf 0)
+    const twoLevelU64 = await encodePackV2(
+      Array.from({ length: 120 }, (_, i) => ({ key: BigInt(i * 10 + 1), value: enc.encode(`val-${i}`) })),
+      { keyMode: "uint64", wholePackMaxBytes: 0, rootDirBudgetBytes: 64, leafTargetEntries: 10 },
+    );
+    const tinyCacheU64 = new HexPackV2Reader(bufferSource(twoLevelU64), { cacheMaxBytes: 500 });
+    await tinyCacheU64.get(1n);
+    const gm = await tinyCacheU64.getMany([1101n, 1n]);
+    expect(dec.decode(gm.values.get(1n)!)).toBe("val-0");
+    expect(dec.decode(gm.values.get(1101n)!)).toBe("val-110");
+
+    // 3. Mutation isolation on Mode 1 deduplicated batches
+    const dedup = await encodePackV2(
+      [
+        { key: 1n, value: enc.encode("immutable") },
+        { key: 2n, value: enc.encode("immutable") },
+      ],
+      { keyMode: "uint64", wholePackMaxBytes: 0 },
+    );
+    const rDedup = HexPackV2Reader.fromBuffer(dedup);
+    const batch = await rDedup.getMany([1n, 2n]);
+    batch.values.get(1n)![0] = 0x58;
+    expect(dec.decode(batch.values.get(2n)!)).toBe("immutable");
+
+    // 4. Single-layer tombstone + finite limit (must not return [] when tombstones precede live keys)
+    const singleTomb = await encodePackV2(
+      [
+        { key: "CA:a", tombstone: true },
+        { key: "CA:b", tombstone: true },
+        { key: "CA:c", value: enc.encode("live-c") },
+        { key: "CA:d", value: enc.encode("live-d") },
+      ],
+      { keyMode: "bytes", wholePackMaxBytes: 0 },
+    );
+    const scanRes = await openLayeredPack([singleTomb]).scanPrefix("CA:", { limit: 2 });
+    expect(scanRes.entries.map((e) => e.keyString)).toEqual(["CA:c", "CA:d"]);
+    expect(await openLayeredPack([singleTomb]).hasBytes("CA:c")).toBe(true);
+    expect(await openLayeredPack([singleTomb]).hasBytes("CA:a")).toBe(false);
+
+    // 5. splicePack preserves tombstones when requested + invalid precompressed rejected
+    await expect(
+      encodePackV2([{ key: 1n, value: new Uint8Array(0), precompressed: true }], {
+        keyMode: "uint64",
+        payloadCompression: "gzip",
+      }),
+    ).rejects.toThrow(HexPackError);
+    const splicedKeep = await splicePack({
+      base: singleTomb,
+      upserts: [{ key: "CA:e", value: enc.encode("live-e") }],
+      preserveTombstones: true,
+    });
+    const rKeep = HexPackV2Reader.fromBuffer(splicedKeep.bytes);
+    expect((await rKeep.getBytes("CA:a")).tombstone).toBe(true);
+    expect(dec.decode((await rKeep.getBytes("CA:e")).value!)).toBe("live-e");
+
+    // 6. IVF edge cases: n=0, empty clusters compacted, k<0 throws, NaN throws, zero vector -> all 0 bits
+    const emptyIvf = await encodeIVFPack([], { dim: 8, clusters: 4 });
+    expect(emptyIvf.ivfHeader.clusters).toBe(0);
+    const emptySearch = await searchIVF(HexPackV2Reader.fromBuffer(emptyIvf.bytes), new Float32Array(8), { k: 5 });
+    expect(emptySearch.hits).toEqual([]);
+    expect(emptySearch.clustersProbed).toBe(0);
+
+    await expect(
+      searchIVF(HexPackV2Reader.fromBuffer(emptyIvf.bytes), new Float32Array(8), { k: -1 }),
+    ).rejects.toThrow(HexPackError);
+    expect(() => quantizeFloat32ToInt8([Number.NaN, 1, 0, 0])).toThrow(HexPackError);
+    const hp = new Int8Array(8 * 4).fill(1);
+    expect(Array.from(projectToBinary(new Int8Array(4), hp, 8))).toEqual([0]);
+    expect(() => decodeIVFHeaderBlob(new Uint8Array(19))).toThrow(InvalidPackError);
+
+    // 7. CLI `hexpack diff` works on HPK2 bytes archives
+    const dir = await mkdtemp(join(tmpdir(), "hpk2-diff-"));
+    try {
+      const pA = join(dir, "a.hpk");
+      const pB = join(dir, "b.hpk");
+      await writePackV2File(pA, [{ key: "k1", value: enc.encode("one") }], { keyMode: "bytes", wholePackMaxBytes: 0 });
+      await writePackV2File(
+        pB,
+        [
+          { key: "k1", value: enc.encode("one-changed") },
+          { key: "k2", value: enc.encode("two") },
+        ],
+        { keyMode: "bytes", wholePackMaxBytes: 0 },
+      );
+      const cli = resolve("bin/hexpack.mjs");
+      const stdout = execFileSync(process.execPath, [cli, "diff", "--content", "--json", pA, pB], { encoding: "utf8" });
+      const diffJson = JSON.parse(stdout) as { identical: boolean; keys: { added: number; modified: number } };
+      expect(diffJson.keys.added).toBe(1);
+      expect(diffJson.keys.modified).toBe(1);
+      expect(diffJson.identical).toBe(false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -250,9 +250,11 @@ Stored raw (uncompressed) and verified against `header.filterCrc32`:
   - Byte keys are mapped to `uint64` via deterministic 64-bit FNV-1a + Murmur64 finalizer (`hashBytes64`).
   - `uint64` keys are mixed with `seed` via `murmur64((key + seed) & 0xFFFFFFFFFFFFFFFF)`.
 
-## 12. Prefix-Compressed Byte Key Directory (`keyMode = 1`)
+## 12. Prefix-Compressed Byte Key Directory (`keyMode = 1`) & Tombstone Layouts
 
-Compressed with `internalCompression`. After decompression:
+All directory and Mode 0 bodies are compressed with `internalCompression`.
+
+### 12.1 Mode 1 Byte Key Directory (`keyMode = 1`)
 1. `count` (`varint`)
 2. `restartInterval` (`varint >= 1`, default `16`)
 3. `blockFlags` (`u8`: bit `0` = leaf pointers present, bit `1` = tombstones present)
@@ -260,6 +262,18 @@ Compressed with `internalCompression`. After decompression:
 5. `count` prefix-compressed keys: `[sharedPrefixLen: varint][suffixLen: varint][suffixBytes]`, with `sharedPrefixLen = 0` at every `i % restartInterval == 0`. Keys MUST be strictly ascending in unsigned byte lexicographical order.
 6. `lengths[count]` (`varint`; `0` for tombstones)
 7. `offsets[count]` (`u64 varint`; `0` for tombstones or contiguous data entries, else `offset + 1`).
+
+### 12.2 Mode 1 `uint64` Tombstone-Aware Directory (`keyMode = 0` + `HAS_TOMBSTONES`)
+Used for leaf blocks (or single-level root blocks) when `HAS_TOMBSTONES` is set. Two-level `uint64` Root Directories contain only leaf pointers and use standard `HPK1` directory encoding without `tombBits`:
+1. `count` (`varint`), `tombBits[ceil(count / 8)]`
+2. Delta-encoded ascending `u64` keys (`varintBigInt`)
+3. `runLengths[count]` (`varint`; never merges tombstones with live runs)
+4. `lengths[count]` (`varint`; `0` for tombstones)
+5. `offsets[count]` (`u64 varint`; `0` for tombstones or contiguous data runs, else `offset + 1`).
+
+### 12.3 Mode 0 (`WHOLE`) Bodies with Tombstones / Byte Keys
+- **`uint64` + `HAS_TOMBSTONES`:** `[count: varint][tombBits[ceil(count/8)]][deltaKeys...]` followed by either `[lengths[count]][livePayloads...]` (non-dedup) or `[valueIndices[count]][uniqueCount: varint][uniqueLengths[uniqueCount]][uniquePayloads...]` (dedup).
+- **`bytes` (`keyMode = 1`):** `[count: varint][optional tombBits[ceil(count/8)]][prefix-compressed keys (restartInterval=16)...]` followed by the same non-dedup or deduplicated payload layout as above.
 
 ## 13. `IVF1` Co-Located Vector Index Convention
 

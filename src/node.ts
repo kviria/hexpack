@@ -680,7 +680,8 @@ async function streamV2SectionsToHandle(
   handle: FileHandle,
   sections: Awaited<ReturnType<typeof encodePackV2Sections>>,
 ): Promise<HexPackV2Header> {
-  const stage = new Uint8Array(WRITE_STAGE_BYTES);
+  const stageSize = Math.min(WRITE_STAGE_BYTES, Math.max(4096, sections.totalArchiveBytes));
+  const stage = new Uint8Array(stageSize);
   let stageLen = 0;
   let fileOffset = 0;
 
@@ -758,16 +759,17 @@ export async function splicePackFile(
   options?: Omit<SplicePackOptions, "base">,
 ): Promise<Omit<SplicePackResult, "bytes">> {
   const src = fileSource(baseFilePath);
+  let res: SplicePackResult;
   try {
-    const res = await splicePack({ ...options, base: src });
-    const handle = await open(outFilePath, "w");
-    try {
-      await writeAll(handle, res.bytes, res.bytes.byteLength, 0);
-    } finally {
-      await handle.close();
-    }
-    return { header: res.header, stats: res.stats };
+    res = await splicePack({ ...options, base: src });
   } finally {
     await src.close();
   }
+  const handle = await open(outFilePath, "w");
+  try {
+    await writeAll(handle, res.bytes, res.bytes.byteLength, 0);
+  } finally {
+    await handle.close();
+  }
+  return { header: res.header, stats: res.stats };
 }

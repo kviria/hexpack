@@ -570,7 +570,7 @@ export function encodeU64V2Directory(
   w.varint(n);
   if (n === 0) return w.finish();
 
-  const tombBits = new Uint8Array((n + 7) >>> 3);
+  const tombBits = new Uint8Array(Math.ceil(n / 8));
   for (let i = 0; i < n; i += 1) {
     if (entries[i]!.tombstone) tombBits[i >>> 3]! |= 1 << (i & 7);
   }
@@ -634,7 +634,7 @@ export function decodeU64V2Directory(
     return [];
   }
 
-  const bitsetBytes = (count + 7) >>> 3;
+  const bitsetBytes = Math.ceil(count / 8);
   if (bitsetBytes + count * 4 > r.remaining) {
     throw new InvalidPackError(`u64 v2 directory entry count (${count}) exceeds buffer capacity`);
   }
@@ -754,7 +754,7 @@ function encodeU64V2WholeBody(
   w.varint(n);
   if (n === 0) return w.finish();
 
-  const tombBits = new Uint8Array((n + 7) >>> 3);
+  const tombBits = new Uint8Array(Math.ceil(n / 8));
   for (let i = 0; i < n; i += 1) {
     if (sorted[i]!.tombstone) tombBits[i >>> 3]! |= 1 << (i & 7);
   }
@@ -814,7 +814,13 @@ function decodeU64V2WholeBody(
     return out;
   }
 
-  const tombBits = r.slice((count + 7) >>> 3);
+  const bitsetBytes = Math.ceil(count / 8);
+  if (bitsetBytes + count * 2 > r.remaining) {
+    throw new InvalidPackError(
+      `Mode 0 u64 entryCount (${count}) exceeds buffer capacity (${r.remaining} bytes)`,
+    );
+  }
+  const tombBits = r.slice(bitsetBytes);
   const isTomb = (i: number): boolean => (tombBits[i >>> 3]! & (1 << (i & 7))) !== 0;
 
   const keys = new Array<bigint>(count);
@@ -851,6 +857,11 @@ function decodeU64V2WholeBody(
     const uniqueCount = r.varint();
     if (uniqueCount !== header.uniquePayloadCount) {
       throw new InvalidPackError("Mode 0 uniquePayloadCount mismatch");
+    }
+    if (uniqueCount > r.remaining) {
+      throw new InvalidPackError(
+        `Mode 0 uniquePayloadCount (${uniqueCount}) exceeds remaining buffer (${r.remaining} bytes)`,
+      );
     }
     const uLens = new Array<number>(uniqueCount);
     let total = 0;
@@ -1013,11 +1024,23 @@ export async function encodePackV2Sections(
   options?: EncodeV2Options,
 ): Promise<EncodedPackV2Sections> {
   const keyModeName: KeyModeName = options?.keyMode ?? "uint64";
+  if (keyModeName !== "uint64" && keyModeName !== "bytes") {
+    throw new HexPackError("INVALID_ARGUMENT", `Invalid keyMode: ${String(keyModeName)}`);
+  }
   const keyModeId: KeyModeId = keyModeName === "bytes" ? KEY_MODE_BYTES : KEY_MODE_UINT64;
   const enableFilter = options?.enableFilter ?? true;
   const wholePackMaxBytes = options?.wholePackMaxBytes ?? DEFAULT_WHOLE_PACK_MAX_BYTES;
   const rootDirBudgetBytes = options?.rootDirBudgetBytes ?? DEFAULT_ROOT_DIR_BUDGET_BYTES;
   const leafTargetEntries = options?.leafTargetEntries ?? DEFAULT_LEAF_TARGET_ENTRIES;
+  if (!Number.isSafeInteger(wholePackMaxBytes) || wholePackMaxBytes < 0) {
+    throw new HexPackError("INVALID_ARGUMENT", `wholePackMaxBytes must be >= 0, got ${wholePackMaxBytes}`);
+  }
+  if (!Number.isSafeInteger(rootDirBudgetBytes) || rootDirBudgetBytes < 64) {
+    throw new HexPackError("INVALID_ARGUMENT", `rootDirBudgetBytes must be >= 64, got ${rootDirBudgetBytes}`);
+  }
+  if (!Number.isSafeInteger(leafTargetEntries) || leafTargetEntries < 2) {
+    throw new HexPackError("INVALID_ARGUMENT", `leafTargetEntries must be >= 2, got ${leafTargetEntries}`);
+  }
   const internalCompression: CompressionName = options?.internalCompression ?? "gzip";
   const payloadCompression: CompressionName = options?.payloadCompression ?? "gzip";
   const internalCompressionId = compressionNameToId(internalCompression);
@@ -1053,11 +1076,19 @@ export async function encodePackV2Sections(
     }
     const val = tombstone ? null : item.value!;
     const precompressed = !tombstone && Boolean(item.precompressed) && payloadCompressionId !== 0;
-    if (precompressed) hasAnyPrecompressed = true;
+    if (precompressed) {
+      if (!val || val.byteLength === 0) {
+        throw new HexPackError("INVALID_ARGUMENT", "precompressed payload cannot be empty");
+      }
+      if (payloadCompression === "gzip" && (val.byteLength < 2 || val[0] !== 0x1f || val[1] !== 0x8b)) {
+        throw new HexPackError("INVALID_ARGUMENT", "precompressed gzip payload is missing 0x1f 0x8b magic");
+      }
+      hasAnyPrecompressed = true;
+    }
     if (val) rawPayloadTotal += val.byteLength;
 
     let hilbert: number | null = null;
-    if (item.coord !== undefined) {
+    if (!tombstone && item.coord !== undefined) {
       hasAnyCoord = true;
       hilbert = latLngToHilbert(item.coord[0], item.coord[1], hilbertOrder);
     }
@@ -1294,32 +1325,40 @@ export async function encodePackV2Sections(
       rootDirBytes = singleRoot;
     } else {
       hasLeafDirs = true;
-      const leafSegments: Uint8Array[] = [];
-      const rootPointers: U64V2DirectoryEntry[] = [];
-      let leafOffsetCursor = 0;
-      for (let i = 0; i < flat.length; i += leafTargetEntries) {
-        const chunk = flat.slice(i, i + leafTargetEntries);
-        const leafComp = await compressBytes(
-          encodeU64V2Directory(chunk, hasTombstones),
+      let chunkSize = leafTargetEntries;
+      for (;;) {
+        const leafSegments: Uint8Array[] = [];
+        const rootPointers: U64V2DirectoryEntry[] = [];
+        let leafOffsetCursor = 0;
+        for (let i = 0; i < flat.length; i += chunkSize) {
+          const chunk = flat.slice(i, i + chunkSize);
+          const leafComp = await compressBytes(
+            encodeU64V2Directory(chunk, hasTombstones),
+            internalCompression,
+            codecs,
+          );
+          rootPointers.push({
+            key: chunk[0]!.key,
+            offset: leafOffsetCursor,
+            length: leafComp.byteLength,
+            runLength: 0,
+            tombstone: false,
+          });
+          leafSegments.push(leafComp);
+          leafOffsetCursor += leafComp.byteLength;
+        }
+        const candRoot = await compressBytes(
+          encodeU64V2Directory(rootPointers, false),
           internalCompression,
           codecs,
         );
-        rootPointers.push({
-          key: chunk[0]!.key,
-          offset: leafOffsetCursor,
-          length: leafComp.byteLength,
-          runLength: 0,
-          tombstone: false,
-        });
-        leafSegments.push(leafComp);
-        leafOffsetCursor += leafComp.byteLength;
+        if (candRoot.byteLength <= rootDirBudgetBytes || chunkSize >= flat.length) {
+          leafDirsBytes = concatSegments(leafSegments);
+          rootDirBytes = candRoot;
+          break;
+        }
+        chunkSize *= 2;
       }
-      leafDirsBytes = concatSegments(leafSegments);
-      rootDirBytes = await compressBytes(
-        encodeU64V2Directory(rootPointers, false),
-        internalCompression,
-        codecs,
-      );
     }
   } else {
     // keyMode === "bytes"
@@ -1346,32 +1385,40 @@ export async function encodePackV2Sections(
       rootDirBytes = singleRoot;
     } else {
       hasLeafDirs = true;
-      const leafSegments: Uint8Array[] = [];
-      const rootPointers: BytesDirectoryEntry[] = [];
-      let leafOffsetCursor = 0;
-      for (let i = 0; i < flat.length; i += leafTargetEntries) {
-        const chunk = flat.slice(i, i + leafTargetEntries);
-        const leafComp = await compressBytes(
-          encodeBytesDirectory(chunk, { hasTombstones }),
+      let chunkSize = leafTargetEntries;
+      for (;;) {
+        const leafSegments: Uint8Array[] = [];
+        const rootPointers: BytesDirectoryEntry[] = [];
+        let leafOffsetCursor = 0;
+        for (let i = 0; i < flat.length; i += chunkSize) {
+          const chunk = flat.slice(i, i + chunkSize);
+          const leafComp = await compressBytes(
+            encodeBytesDirectory(chunk, { hasTombstones }),
+            internalCompression,
+            codecs,
+          );
+          rootPointers.push({
+            key: chunk[0]!.key,
+            offset: leafOffsetCursor,
+            length: leafComp.byteLength,
+            isLeafPointer: true,
+            tombstone: false,
+          });
+          leafSegments.push(leafComp);
+          leafOffsetCursor += leafComp.byteLength;
+        }
+        const candRoot = await compressBytes(
+          encodeBytesDirectory(rootPointers, { hasTombstones: false }),
           internalCompression,
           codecs,
         );
-        rootPointers.push({
-          key: chunk[0]!.key,
-          offset: leafOffsetCursor,
-          length: leafComp.byteLength,
-          isLeafPointer: true,
-          tombstone: false,
-        });
-        leafSegments.push(leafComp);
-        leafOffsetCursor += leafComp.byteLength;
+        if (candRoot.byteLength <= rootDirBudgetBytes || chunkSize >= flat.length) {
+          leafDirsBytes = concatSegments(leafSegments);
+          rootDirBytes = candRoot;
+          break;
+        }
+        chunkSize *= 2;
       }
-      leafDirsBytes = concatSegments(leafSegments);
-      rootDirBytes = await compressBytes(
-        encodeBytesDirectory(rootPointers, { hasTombstones: false }),
-        internalCompression,
-        codecs,
-      );
     }
   }
 
@@ -1514,13 +1561,6 @@ export interface ScanPrefixResult {
   readonly stats: ReadStats;
 }
 
-export interface GetRangeBytesOptions extends ReadCallOptions {
-  readonly limit?: number | undefined;
-  readonly includeMin?: boolean | undefined;
-  readonly includeMax?: boolean | undefined;
-  readonly includeTombstones?: boolean | undefined;
-}
-
 export interface VerifyV2Report {
   readonly valid: boolean;
   readonly header: HexPackV2Header;
@@ -1582,6 +1622,8 @@ export class HexPackV2Reader {
   private readonly maxDecompressedBytes: number;
   private readonly etagValidation: EtagValidationMode;
   private readonly conditionalRequests: boolean;
+  private readonly retryOnStale: boolean;
+  private readonly onStale: ((error: StalePackError) => void) | undefined;
   private readonly defaultRangePlan: RangePlanOptions | undefined;
   private readonly codecs: CompressionCodecRegistry | undefined;
   private readonly cachePrefix: string;
@@ -1591,6 +1633,8 @@ export class HexPackV2Reader {
   private readonly bytesLeafCache: SharedPromiseCache<readonly BytesDirectoryEntry[]>;
 
   private etag: string | undefined;
+  private activeVersion: string | null = null;
+  private expectedArchiveSize: number | null = null;
   private fullArchiveBytes: Uint8Array | null = null;
   private initialPrefetch: Uint8Array | null = null;
   private cachedRawMetadata: Uint8Array | null = null;
@@ -1602,14 +1646,22 @@ export class HexPackV2Reader {
     this.maxDecompressedBytes = options?.maxDecompressedBytes ?? DEFAULT_MAX_DECOMPRESSED_BYTES;
     this.etagValidation = options?.etagValidation ?? "strict";
     this.conditionalRequests = options?.conditionalRequests ?? false;
+    this.retryOnStale = options?.retryOnStale ?? false;
+    this.onStale = options?.onStale;
     this.defaultRangePlan = options?.rangePlan;
     this.codecs = options?.codecs;
     this.cachePrefix = `${options?.cacheKey ?? "v2"}\0`;
 
-    if (!Number.isSafeInteger(this.prefetchBytes) || this.prefetchBytes < HEADER_V2_BYTES) {
+    if (!Number.isSafeInteger(this.prefetchBytes) || this.prefetchBytes < HEADER_BYTES) {
       throw new HexPackError(
         "INVALID_ARGUMENT",
-        `prefetchBytes must be >= ${HEADER_V2_BYTES}, got ${this.prefetchBytes}`,
+        `prefetchBytes must be >= ${HEADER_BYTES}, got ${this.prefetchBytes}`,
+      );
+    }
+    if (!Number.isSafeInteger(this.maxDecompressedBytes) || this.maxDecompressedBytes < 1) {
+      throw new HexPackError(
+        "INVALID_ARGUMENT",
+        `maxDecompressedBytes must be >= 1, got ${this.maxDecompressedBytes}`,
       );
     }
 
@@ -1636,15 +1688,22 @@ export class HexPackV2Reader {
     }
   }
 
-  static fromBuffer(buffer: Uint8Array | ArrayBuffer, options?: HexPackReaderOptions): HexPackV2Reader {
-    return new HexPackV2Reader(bufferSource(buffer), options);
+  static fromBuffer(
+    buffer: Uint8Array | ArrayBuffer,
+    options?: HexPackReaderOptions & { readonly etag?: string | undefined },
+  ): HexPackV2Reader {
+    return new HexPackV2Reader(bufferSource(buffer, { etag: options?.etag }), options);
   }
 
   static fromUrl(
     url: string | URL,
     options?: HexPackReaderOptions & FetchSourceOptions,
   ): HexPackV2Reader {
-    return new HexPackV2Reader(fetchSource(url, options), options);
+    const urlStr = typeof url === "string" ? url : url.toString();
+    return new HexPackV2Reader(fetchSource(urlStr, options), {
+      ...options,
+      cacheKey: options?.cacheKey ?? urlStr,
+    });
   }
 
   static fromR2(
@@ -1652,7 +1711,69 @@ export class HexPackV2Reader {
     key: string,
     options?: HexPackReaderOptions & R2SourceOptions,
   ): HexPackV2Reader {
-    return new HexPackV2Reader(r2Source(bucket, key, options), options);
+    return new HexPackV2Reader(r2Source(bucket, key, options), {
+      ...options,
+      cacheKey: options?.cacheKey ?? key,
+    });
+  }
+
+  get currentEtag(): string | undefined {
+    return this.etag;
+  }
+
+  /** Clear cached state for this archive (useful after a `StalePackError` to reload). */
+  reset(): void {
+    this.openCache.deletePrefix(this.cachePrefix);
+    this.u64LeafCache.deletePrefix(this.cachePrefix);
+    this.bytesLeafCache.deletePrefix(this.cachePrefix);
+    this.etag = undefined;
+    this.activeVersion = null;
+    this.expectedArchiveSize = null;
+    this.fullArchiveBytes = null;
+    this.initialPrefetch = null;
+    this.cachedRawMetadata = null;
+    this.rawMetadataLoaded = false;
+  }
+
+  private resetStaleVersion(): void {
+    const staleVersion = this.activeVersion;
+    const openKey = `${this.cachePrefix}v2:open`;
+    if (staleVersion !== null) {
+      this.openCache.deleteIf(openKey, (opened) => opened.version === staleVersion);
+      this.u64LeafCache.deletePrefix(`${this.cachePrefix}${staleVersion}\0`);
+      this.bytesLeafCache.deletePrefix(`${this.cachePrefix}${staleVersion}\0`);
+    } else {
+      this.openCache.delete(openKey);
+    }
+    this.etag = undefined;
+    this.activeVersion = null;
+    this.expectedArchiveSize = null;
+    this.fullArchiveBytes = null;
+    this.initialPrefetch = null;
+    this.cachedRawMetadata = null;
+    this.rawMetadataLoaded = false;
+  }
+
+  private checkEtagPair(current: string | undefined, incoming: string | undefined): string | undefined {
+    if (incoming === undefined) return current;
+    if (current === undefined) return incoming;
+    if (this.etagValidation === "strict" && current !== incoming) {
+      throw new StalePackError(`ETag changed from ${current} to ${incoming}`, current, incoming);
+    }
+    return current;
+  }
+
+  private async runWithStaleRetry<T>(fn: (bypassCache: boolean) => Promise<T>): Promise<T> {
+    try {
+      return await fn(false);
+    } catch (err) {
+      if (this.retryOnStale && err instanceof StalePackError) {
+        this.onStale?.(err);
+        this.resetStaleVersion();
+        return fn(true);
+      }
+      throw err;
+    }
   }
 
   private async readSpan(
@@ -1660,37 +1781,68 @@ export class HexPackV2Reader {
     length: number,
     meter: CallMeter,
     signal?: AbortSignal,
+    bypassCache?: boolean,
   ): Promise<Uint8Array> {
     if (length === 0) return EMPTY_BYTES;
-    if (this.fullArchiveBytes && offset + length <= this.fullArchiveBytes.byteLength) {
+    if (this.fullArchiveBytes) {
+      if (offset + length > this.fullArchiveBytes.byteLength) {
+        throw new InvalidPackError(
+          `Range [${offset}, ${offset + length}) exceeds full archive length (${this.fullArchiveBytes.byteLength})`,
+        );
+      }
       meter.cacheHits += 1;
       return this.fullArchiveBytes.subarray(offset, offset + length);
     }
-    if (this.initialPrefetch && offset + length <= this.initialPrefetch.byteLength) {
+    if (!bypassCache && this.initialPrefetch && offset + length <= this.initialPrefetch.byteLength) {
       meter.cacheHits += 1;
       return this.initialPrefetch.subarray(offset, offset + length);
     }
 
     meter.httpRequests += 1;
     meter.spansRequested += 1;
-    const res = await this.source.read(offset, length, {
-      signal,
-      ifMatch: this.conditionalRequests ? this.etag : undefined,
-    });
-    if (res.etag !== undefined) {
-      if (this.etag === undefined) {
-        this.etag = res.etag;
-      } else if (this.etagValidation === "strict" && this.etag !== res.etag) {
-        throw new StalePackError(`ETag changed from ${this.etag} to ${res.etag}`);
+    let res;
+    try {
+      res = await this.source.read(offset, length, {
+        signal,
+        ifMatch: this.conditionalRequests ? this.etag : undefined,
+        ...(bypassCache ? { bypassCache: true } : {}),
+      });
+    } catch (err) {
+      if (
+        err instanceof NetworkError &&
+        err.status === 416 &&
+        this.expectedArchiveSize !== null &&
+        offset < this.expectedArchiveSize
+      ) {
+        throw new StalePackError(
+          `Remote archive shrank or changed mid-read (HTTP 416 for offset ${offset} < ${this.expectedArchiveSize})`,
+          this.etag,
+        );
       }
+      throw err;
     }
+    this.etag = this.checkEtagPair(this.etag, res.etag);
     meter.bytesFetched += res.bytes.byteLength;
     if (res.fullArchive) {
+      if (this.expectedArchiveSize !== null && res.bytes.byteLength !== this.expectedArchiveSize) {
+        throw new InvalidPackError(
+          `Archive total size (${res.bytes.byteLength}) does not match header totalArchiveBytes (${this.expectedArchiveSize})`,
+        );
+      }
       this.fullArchiveBytes = res.bytes;
       if (offset + length > res.bytes.byteLength) {
-        throw new NetworkError(`Range [${offset}, ${offset + length}) exceeds full archive length`);
+        throw new InvalidPackError(`Range [${offset}, ${offset + length}) exceeds full archive length`);
       }
       return res.bytes.subarray(offset, offset + length);
+    }
+    if (
+      this.expectedArchiveSize !== null &&
+      res.totalLength !== undefined &&
+      res.totalLength !== this.expectedArchiveSize
+    ) {
+      throw new InvalidPackError(
+        `Source totalLength (${res.totalLength}) disagrees with header totalArchiveBytes (${this.expectedArchiveSize})`,
+      );
     }
     if (res.bytes.byteLength < length) {
       throw new NetworkError(
@@ -1704,6 +1856,7 @@ export class HexPackV2Reader {
     spans: readonly RangeSpan[],
     meter: CallMeter,
     options?: ReadCallOptions,
+    bypassCache?: boolean,
   ): Promise<Map<string, Uint8Array>> {
     const out = new Map<string, Uint8Array>();
     const missing: RangeSpan[] = [];
@@ -1715,12 +1868,17 @@ export class HexPackV2Reader {
         out.set(k, EMPTY_BYTES);
         continue;
       }
-      if (this.fullArchiveBytes && sp.offset + sp.length <= this.fullArchiveBytes.byteLength) {
+      if (this.fullArchiveBytes) {
+        if (sp.offset + sp.length > this.fullArchiveBytes.byteLength) {
+          throw new InvalidPackError(
+            `Range [${sp.offset}, ${sp.offset + sp.length}) exceeds full archive length`,
+          );
+        }
         meter.cacheHits += 1;
         out.set(k, this.fullArchiveBytes.subarray(sp.offset, sp.offset + sp.length));
         continue;
       }
-      if (this.initialPrefetch && sp.offset + sp.length <= this.initialPrefetch.byteLength) {
+      if (!bypassCache && this.initialPrefetch && sp.offset + sp.length <= this.initialPrefetch.byteLength) {
         meter.cacheHits += 1;
         out.set(k, this.initialPrefetch.subarray(sp.offset, sp.offset + sp.length));
         continue;
@@ -1739,7 +1897,7 @@ export class HexPackV2Reader {
     const fetched = await Promise.all(
       merged.map(async (m) => ({
         offset: m.offset,
-        bytes: await this.readSpan(m.offset, m.length, meter, options?.signal),
+        bytes: await this.readSpan(m.offset, m.length, meter, options?.signal, bypassCache),
       })),
     );
 
@@ -1757,31 +1915,148 @@ export class HexPackV2Reader {
     return out;
   }
 
-  private async open(meter: CallMeter, signal?: AbortSignal): Promise<OpenedV2Archive> {
-    const openKey = `${this.cachePrefix}open`;
+  private async open(meter: CallMeter, signal?: AbortSignal, bypassCache?: boolean): Promise<OpenedV2Archive> {
+    const openKey = `${this.cachePrefix}v2:open`;
+    let localFullToCommit: Uint8Array | null = null;
+    let localPrefetchToCommit: Uint8Array | null = null;
+
     const loaded = await this.openCache.getOrLoad(
       openKey,
       async (internalSignal) => {
-        // Initial prefix fetch
+        // Keep ALL boot state strictly local so transient failures never poison `this.*`.
+        let localEtag: string | undefined;
+        let localFull: Uint8Array | null = null;
+        let localPrefetch: Uint8Array;
+
         meter.httpRequests += 1;
         meter.spansRequested += 1;
-        const first = await this.source.read(0, this.prefetchBytes, { signal: internalSignal });
+        const first = await this.source.read(0, this.prefetchBytes, {
+          signal: internalSignal,
+          ...(bypassCache ? { bypassCache: true } : {}),
+        });
         meter.bytesFetched += first.bytes.byteLength;
-        if (first.etag !== undefined) this.etag = first.etag;
-        if (first.fullArchive) this.fullArchiveBytes = first.bytes;
-        this.initialPrefetch = first.bytes;
+        localEtag = this.checkEtagPair(localEtag, first.etag);
+        localPrefetch = first.bytes;
 
-        const header = decodeAnyHeader(first.bytes);
+        // If caller set prefetchBytes in [96, 127] (HPK1 compat) and archive is HPK2, fetch rest of 128 B header.
+        if (
+          !first.fullArchive &&
+          localPrefetch.byteLength >= 4 &&
+          localPrefetch.byteLength < HEADER_V2_BYTES &&
+          localPrefetch[0] === MAGIC_V2_0 &&
+          localPrefetch[1] === MAGIC_V2_1 &&
+          localPrefetch[2] === MAGIC_V2_2 &&
+          localPrefetch[3] === MAGIC_V2_3
+        ) {
+          meter.httpRequests += 1;
+          meter.spansRequested += 1;
+          const tailHdr = await this.source.read(
+            localPrefetch.byteLength,
+            HEADER_V2_BYTES - localPrefetch.byteLength,
+            {
+              signal: internalSignal,
+              ifMatch: this.conditionalRequests ? localEtag : undefined,
+              ...(bypassCache ? { bypassCache: true } : {}),
+            },
+          );
+          meter.bytesFetched += tailHdr.bytes.byteLength;
+          localEtag = this.checkEtagPair(localEtag, tailHdr.etag);
+          if (tailHdr.fullArchive) {
+            localFull = tailHdr.bytes;
+            localPrefetch = tailHdr.bytes;
+          } else {
+            const stitched = new Uint8Array(localPrefetch.byteLength + tailHdr.bytes.byteLength);
+            stitched.set(localPrefetch, 0);
+            stitched.set(tailHdr.bytes, localPrefetch.byteLength);
+            localPrefetch = stitched;
+          }
+        }
+
+        const header = decodeAnyHeader(localPrefetch);
         if (first.totalLength !== undefined && first.totalLength !== header.totalArchiveBytes) {
           throw new InvalidPackError(
             `Archive size mismatch: transport=${first.totalLength}, header=${header.totalArchiveBytes}`,
           );
         }
+        if (first.fullArchive || localFull !== null) {
+          const full = localFull ?? first.bytes;
+          if (full.byteLength !== header.totalArchiveBytes) {
+            throw new InvalidPackError(
+              `Full archive size mismatch: got ${full.byteLength}, header=${header.totalArchiveBytes}`,
+            );
+          }
+          localFull = full;
+          localPrefetch = full;
+        } else if (localPrefetch.byteLength >= header.totalArchiveBytes) {
+          localFull = localPrefetch.subarray(0, header.totalArchiveBytes);
+        }
 
-        // Load & verify optional Binary Fuse8 filter (uncompressed zero-copy!)
+        // If filter + rootDir overflow initialPrefetch, fetch ONE single tail span [have, neededEnd)
+        // instead of 2 sequential Range GETs re-reading bytes already in localPrefetch!
+        const filterEnd = header.hasFilter && header.filterLength > 0 ? header.filterOffset + header.filterLength : 0;
+        const rootEnd = header.rootDirOffset + header.rootDirLength;
+        const neededEnd = Math.max(filterEnd, rootEnd);
+        if (localFull === null && neededEnd > localPrefetch.byteLength) {
+          const missingStart = localPrefetch.byteLength;
+          const missingLen = neededEnd - missingStart;
+          meter.httpRequests += 1;
+          meter.spansRequested += 1;
+          let tail;
+          try {
+            tail = await this.source.read(missingStart, missingLen, {
+              signal: internalSignal,
+              ifMatch: this.conditionalRequests ? localEtag : undefined,
+              ...(bypassCache ? { bypassCache: true } : {}),
+            });
+          } catch (err) {
+            if (err instanceof NetworkError && err.status === 416) {
+              throw new StalePackError(
+                `Remote archive shrank or changed mid-read (HTTP 416 fetching prefix tail)`,
+                localEtag,
+              );
+            }
+            throw err;
+          }
+          meter.bytesFetched += tail.bytes.byteLength;
+          localEtag = this.checkEtagPair(localEtag, tail.etag);
+          if (tail.fullArchive) {
+            if (tail.bytes.byteLength !== header.totalArchiveBytes) {
+              throw new InvalidPackError(
+                `Full archive size mismatch: got ${tail.bytes.byteLength}, header=${header.totalArchiveBytes}`,
+              );
+            }
+            localFull = tail.bytes;
+            localPrefetch = tail.bytes;
+          } else {
+            if (tail.totalLength !== undefined && tail.totalLength !== header.totalArchiveBytes) {
+              throw new InvalidPackError(
+                `Source totalLength (${tail.totalLength}) disagrees with header (${header.totalArchiveBytes})`,
+              );
+            }
+            if (tail.bytes.byteLength < missingLen) {
+              throw new NetworkError(
+                `Short prefix tail read at ${missingStart}: expected ${missingLen}, got ${tail.bytes.byteLength}`,
+              );
+            }
+            const stitched = new Uint8Array(neededEnd);
+            stitched.set(localPrefetch, 0);
+            stitched.set(tail.bytes.subarray(0, missingLen), missingStart);
+            localPrefetch = stitched;
+          }
+        }
+
+        const slicePrefix = (off: number, len: number): Uint8Array => {
+          const buf = localFull ?? localPrefetch;
+          if (off + len > buf.byteLength) {
+            throw new InvalidPackError(`Prefix section [${off}, ${off + len}) out of bounds (${buf.byteLength})`);
+          }
+          return buf.subarray(off, off + len);
+        };
+
+        // Load & verify optional Binary Fuse8 filter (copied cleanly off prefix buffer inside KeyFilter.decode!)
         let filter: KeyFilter | null = null;
         if (header.hasFilter && header.filterLength > 0) {
-          const filterRaw = await this.readSpan(header.filterOffset, header.filterLength, meter, internalSignal);
+          const filterRaw = slicePrefix(header.filterOffset, header.filterLength);
           const gotCrc = crc32(filterRaw);
           if (gotCrc !== header.filterCrc32) {
             throw new InvalidPackError(
@@ -1792,7 +2067,7 @@ export class HexPackV2Reader {
         }
 
         // Load & verify Root Directory / Whole Body
-        const rootRaw = await this.readSpan(header.rootDirOffset, header.rootDirLength, meter, internalSignal);
+        const rootRaw = slicePrefix(header.rootDirOffset, header.rootDirLength);
         const gotRootCrc = crc32(rootRaw);
         if (gotRootCrc !== header.rootDirCrc32) {
           throw new InvalidPackError(
@@ -1842,7 +2117,7 @@ export class HexPackV2Reader {
           });
         }
 
-        const version = `${this.etag ?? ""}\0${header.totalArchiveBytes}:${header.rootDirCrc32.toString(16)}`;
+        const version = `${localEtag ?? ""}\0${header.totalArchiveBytes}:${header.rootDirCrc32.toString(16)}`;
         const opened: OpenedV2Archive = {
           header,
           filter,
@@ -1850,17 +2125,36 @@ export class HexPackV2Reader {
           bytesRootDir,
           u64WholeMap,
           bytesWholeEntries,
-          etag: this.etag,
+          etag: localEtag,
           version,
         };
+        // Commit local buffers only after full header + filter + rootDir validation passes!
+        localFullToCommit = localFull;
+        localPrefetchToCommit = localPrefetch;
+
+        // Honest decoded memory accounting for bounded LRU caches
+        const decodedDirBytes =
+          header.mode === MODE_WHOLE
+            ? rootDecomp.byteLength
+            : header.keyModeId === KEY_MODE_BYTES
+              ? (bytesRootDir?.length ?? 0) * 140
+              : (u64RootDir?.length ?? 0) * 48;
         return {
           value: opened,
-          bytes: Math.max(256, header.rootDirLength + header.filterLength),
+          bytes: Math.max(256, header.filterLength + decodedDirBytes),
         };
       },
       signal,
     );
+
     if (loaded.fromCache) meter.cacheHits += 1;
+    // CRITICAL: Always synchronize `this.etag`, `this.activeVersion`, and `this.expectedArchiveSize`
+    // even on warm shared-cache hits so ETag strict validation never silently disables!
+    this.etag = this.checkEtagPair(this.etag, loaded.value.etag);
+    this.activeVersion = loaded.value.version;
+    this.expectedArchiveSize = loaded.value.header.totalArchiveBytes;
+    if (localFullToCommit !== null) this.fullArchiveBytes = localFullToCommit;
+    if (localPrefetchToCommit !== null) this.initialPrefetch = localPrefetchToCommit;
     return loaded.value;
   }
 
@@ -1875,7 +2169,9 @@ export class HexPackV2Reader {
   }
 
   async getMetadataBytes(signal?: AbortSignal): Promise<Uint8Array | null> {
-    if (this.rawMetadataLoaded) return this.cachedRawMetadata;
+    if (this.rawMetadataLoaded) {
+      return this.cachedRawMetadata ? this.cachedRawMetadata.slice() : null;
+    }
     const meter: CallMeter = { httpRequests: 0, bytesFetched: 0, usefulBytes: 0, cacheHits: 0, spansRequested: 0 };
     const opened = await this.open(meter, signal);
     const { header } = opened;
@@ -1891,13 +2187,18 @@ export class HexPackV2Reader {
     const decomp = await decompressBytes(raw, header.internalCompression, this.maxDecompressedBytes, this.codecs);
     this.cachedRawMetadata = decomp;
     this.rawMetadataLoaded = true;
-    return decomp;
+    return decomp.slice();
   }
 
   async getMetadata<T = unknown>(signal?: AbortSignal): Promise<T | null> {
     const bytes = await this.getMetadataBytes(signal);
     if (!bytes) return null;
-    return JSON.parse(TEXT_DECODER.decode(bytes)) as T;
+    try {
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      return JSON.parse(text) as T;
+    } catch (err) {
+      throw new InvalidPackError(`Metadata is not valid UTF-8 JSON: ${String(err)}`);
+    }
   }
 
   private async loadU64Leaf(
@@ -1905,6 +2206,7 @@ export class HexPackV2Reader {
     pointer: U64V2DirectoryEntry,
     meter: CallMeter,
     signal?: AbortSignal,
+    bypassCache?: boolean,
   ): Promise<readonly U64V2DirectoryEntry[]> {
     const key = `${this.cachePrefix}${opened.version}\0u64leaf:${pointer.offset}:${pointer.length}`;
     const loaded = await this.u64LeafCache.getOrLoad(
@@ -1915,6 +2217,7 @@ export class HexPackV2Reader {
           pointer.length,
           meter,
           internalSignal,
+          bypassCache,
         );
         const decomp = await decompressBytes(
           raw,
@@ -1929,7 +2232,7 @@ export class HexPackV2Reader {
           dataLength: opened.header.dataLength,
           payloadCompressionId: opened.header.payloadCompressionId,
         });
-        return { value: entries, bytes: Math.max(64, entries.length * 40) };
+        return { value: entries, bytes: Math.max(64, entries.length * 48) };
       },
       signal,
     );
@@ -1942,6 +2245,7 @@ export class HexPackV2Reader {
     pointer: BytesDirectoryEntry,
     meter: CallMeter,
     signal?: AbortSignal,
+    bypassCache?: boolean,
   ): Promise<readonly BytesDirectoryEntry[]> {
     const key = `${this.cachePrefix}${opened.version}\0bleaf:${pointer.offset}:${pointer.length}`;
     const loaded = await this.bytesLeafCache.getOrLoad(
@@ -1952,6 +2256,7 @@ export class HexPackV2Reader {
           pointer.length,
           meter,
           internalSignal,
+          bypassCache,
         );
         const decomp = await decompressBytes(
           raw,
@@ -1966,7 +2271,7 @@ export class HexPackV2Reader {
           dataLength: opened.header.dataLength,
           payloadCompressionId: opened.header.payloadCompressionId,
         });
-        return { value: entries, bytes: Math.max(64, entries.length * 48) };
+        return { value: entries, bytes: Math.max(64, entries.length * 128) };
       },
       signal,
     );
@@ -1977,203 +2282,235 @@ export class HexPackV2Reader {
   // --- uint64 Key Operations ---
 
   async get(keyInput: KeyInput, options?: ReadCallOptions): Promise<GetV2Result> {
-    const startMs = nowMs();
-    const key = parseKey(keyInput);
-    const meter: CallMeter = { httpRequests: 0, bytesFetched: 0, usefulBytes: 0, cacheHits: 0, spansRequested: 0 };
-    const opened = await this.open(meter, options?.signal);
-    if (opened.header.keyModeId !== KEY_MODE_UINT64) {
-      throw new HexPackError("INVALID_ARGUMENT", "Archive uses keyMode='bytes'; call getBytes() instead");
-    }
-
-    // Fast Binary Fuse8 filter rejection (0 Leaf/Data GETs!)
-    if (opened.filter && !opened.filter.mightContainU64(key)) {
-      return {
-        key,
-        value: null,
-        tombstone: false,
-        filterRejected: true,
-        stats: finalizeStats(opened.header.mode, meter, startMs),
-      };
-    }
-
-    if (opened.header.mode === MODE_WHOLE) {
-      const hit = opened.u64WholeMap!.get(key);
-      if (!hit) {
-        return { key, value: null, tombstone: false, filterRejected: false, stats: finalizeStats(0, meter, startMs) };
+    return this.runWithStaleRetry(async (bypassCache) => {
+      const startMs = nowMs();
+      const key = parseKey(keyInput);
+      const meter: CallMeter = { httpRequests: 0, bytesFetched: 0, usefulBytes: 0, cacheHits: 0, spansRequested: 0 };
+      const opened = await this.open(meter, options?.signal, bypassCache);
+      if (opened.header.keyModeId !== KEY_MODE_UINT64) {
+        throw new HexPackError("INVALID_ARGUMENT", "Archive uses keyMode='bytes'; call getBytes() instead");
       }
-      if (hit.value) meter.usefulBytes += hit.value.byteLength;
-      return {
-        key,
-        value: hit.value,
-        tombstone: hit.tombstone,
-        filterRejected: false,
-        stats: finalizeStats(0, meter, startMs),
-      };
-    }
 
-    let entry = lookupDirectory(opened.u64RootDir!, key) as U64V2DirectoryEntry | null;
-    if (!entry) {
-      return { key, value: null, tombstone: false, filterRejected: false, stats: finalizeStats(1, meter, startMs) };
-    }
-    if (entry.runLength === 0) {
-      const leaf = await this.loadU64Leaf(opened, entry, meter, options?.signal);
-      entry = lookupDirectory(leaf, key) as U64V2DirectoryEntry | null;
+      // Fast Binary Fuse8 filter rejection (0 Leaf/Data GETs!)
+      if (opened.filter && !opened.filter.mightContainU64(key)) {
+        return {
+          key,
+          value: null,
+          tombstone: false,
+          filterRejected: true,
+          stats: finalizeStats(opened.header.mode, meter, startMs),
+        };
+      }
+
+      if (opened.header.mode === MODE_WHOLE) {
+        const hit = opened.u64WholeMap!.get(key);
+        if (!hit) {
+          return { key, value: null, tombstone: false, filterRejected: false, stats: finalizeStats(0, meter, startMs) };
+        }
+        if (hit.value) meter.usefulBytes += hit.value.byteLength;
+        return {
+          key,
+          value: hit.value ? hit.value.slice() : null,
+          tombstone: hit.tombstone,
+          filterRejected: false,
+          stats: finalizeStats(0, meter, startMs),
+        };
+      }
+
+      let entry = lookupDirectory(opened.u64RootDir!, key) as U64V2DirectoryEntry | null;
       if (!entry) {
         return { key, value: null, tombstone: false, filterRejected: false, stats: finalizeStats(1, meter, startMs) };
       }
-    }
-    if (entry.tombstone) {
-      return { key, value: null, tombstone: true, filterRejected: false, stats: finalizeStats(1, meter, startMs) };
-    }
+      if (entry.runLength === 0) {
+        const leaf = await this.loadU64Leaf(opened, entry, meter, options?.signal, bypassCache);
+        entry = lookupDirectory(leaf, key) as U64V2DirectoryEntry | null;
+        if (!entry) {
+          return { key, value: null, tombstone: false, filterRejected: false, stats: finalizeStats(1, meter, startMs) };
+        }
+      }
+      if (entry.tombstone) {
+        return { key, value: null, tombstone: true, filterRejected: false, stats: finalizeStats(1, meter, startMs) };
+      }
 
-    const raw = await this.readSpan(opened.header.dataOffset + entry.offset, entry.length, meter, options?.signal);
-    meter.usefulBytes += raw.byteLength;
-    const value = await decompressBytes(
-      raw,
-      opened.header.payloadCompression,
-      this.maxDecompressedBytes,
-      this.codecs,
-    );
-    return { key, value, tombstone: false, filterRejected: false, stats: finalizeStats(1, meter, startMs) };
+      const raw = await this.readSpan(
+        opened.header.dataOffset + entry.offset,
+        entry.length,
+        meter,
+        options?.signal,
+        bypassCache,
+      );
+      meter.usefulBytes += raw.byteLength;
+      const value = await decompressBytes(
+        raw,
+        opened.header.payloadCompression,
+        this.maxDecompressedBytes,
+        this.codecs,
+      );
+      return {
+        key,
+        value: opened.header.payloadCompression === "none" ? value.slice() : value,
+        tombstone: false,
+        filterRejected: false,
+        stats: finalizeStats(1, meter, startMs),
+      };
+    });
   }
 
   async getMany(keysInput: Iterable<KeyInput>, options?: ReadCallOptions): Promise<GetManyV2Result> {
-    const startMs = nowMs();
-    const keys: bigint[] = [];
-    for (const k of keysInput) keys.push(parseKey(k));
-    const meter: CallMeter = { httpRequests: 0, bytesFetched: 0, usefulBytes: 0, cacheHits: 0, spansRequested: 0 };
-    const opened = await this.open(meter, options?.signal);
-    if (opened.header.keyModeId !== KEY_MODE_UINT64) {
-      throw new HexPackError("INVALID_ARGUMENT", "Archive uses keyMode='bytes'; call getManyBytes() instead");
-    }
+    return this.runWithStaleRetry(async (bypassCache) => {
+      const startMs = nowMs();
+      const keys: bigint[] = [];
+      for (const k of keysInput) keys.push(parseKey(k));
+      const meter: CallMeter = { httpRequests: 0, bytesFetched: 0, usefulBytes: 0, cacheHits: 0, spansRequested: 0 };
+      const opened = await this.open(meter, options?.signal, bypassCache);
+      if (opened.header.keyModeId !== KEY_MODE_UINT64) {
+        throw new HexPackError("INVALID_ARGUMENT", "Archive uses keyMode='bytes'; call getManyBytes() instead");
+      }
 
-    const values = new Map<bigint, Uint8Array | null>();
-    const tombstones = new Set<bigint>();
-    let filterRejections = 0;
+      const values = new Map<bigint, Uint8Array | null>();
+      const tombstones = new Set<bigint>();
+      let filterRejections = 0;
 
-    if (opened.header.mode === MODE_WHOLE) {
+      if (opened.header.mode === MODE_WHOLE) {
+        for (const k of keys) {
+          if (values.has(k)) continue;
+          if (opened.filter && !opened.filter.mightContainU64(k)) {
+            values.set(k, null);
+            filterRejections += 1;
+            continue;
+          }
+          const hit = opened.u64WholeMap!.get(k);
+          if (!hit) {
+            values.set(k, null);
+          } else if (hit.tombstone) {
+            values.set(k, null);
+            tombstones.add(k);
+          } else {
+            values.set(k, hit.value ? hit.value.slice() : null);
+            if (hit.value) meter.usefulBytes += hit.value.byteLength;
+          }
+        }
+        return { values, tombstones, filterRejections, stats: finalizeStats(0, meter, startMs) };
+      }
+
+      const leafGroups = new Map<string, { pointer: U64V2DirectoryEntry; keys: bigint[] }>();
+      const resolved = new Map<bigint, U64V2DirectoryEntry>();
+
       for (const k of keys) {
+        if (values.has(k)) continue;
+        values.set(k, null);
         if (opened.filter && !opened.filter.mightContainU64(k)) {
-          values.set(k, null);
           filterRejections += 1;
           continue;
         }
-        const hit = opened.u64WholeMap!.get(k);
-        if (!hit) {
-          values.set(k, null);
-        } else if (hit.tombstone) {
-          values.set(k, null);
+        const rootHit = lookupDirectory(opened.u64RootDir!, k) as U64V2DirectoryEntry | null;
+        if (!rootHit) continue;
+        if (rootHit.runLength === 0) {
+          const lk = `${rootHit.offset}:${rootHit.length}`;
+          let g = leafGroups.get(lk);
+          if (!g) {
+            g = { pointer: rootHit, keys: [] };
+            leafGroups.set(lk, g);
+          }
+          g.keys.push(k);
+        } else if (rootHit.tombstone) {
           tombstones.add(k);
         } else {
-          values.set(k, hit.value);
-          if (hit.value) meter.usefulBytes += hit.value.byteLength;
+          resolved.set(k, rootHit);
         }
       }
-      return { values, tombstones, filterRejections, stats: finalizeStats(0, meter, startMs) };
-    }
 
-    const leafGroups = new Map<string, { pointer: U64V2DirectoryEntry; keys: bigint[] }>();
-    const resolved = new Map<bigint, U64V2DirectoryEntry>();
-
-    for (const k of keys) {
-      if (values.has(k)) continue;
-      values.set(k, null);
-      if (opened.filter && !opened.filter.mightContainU64(k)) {
-        filterRejections += 1;
-        continue;
-      }
-      const rootHit = lookupDirectory(opened.u64RootDir!, k) as U64V2DirectoryEntry | null;
-      if (!rootHit) continue;
-      if (rootHit.runLength === 0) {
-        const lk = `${rootHit.offset}:${rootHit.length}`;
-        let g = leafGroups.get(lk);
-        if (!g) {
-          g = { pointer: rootHit, keys: [] };
-          leafGroups.set(lk, g);
+      if (leafGroups.size > 0) {
+        // Retain peeked leaves locally to eliminate TOCTOU LRU eviction races!
+        const cachedLeaves = new Map<string, readonly U64V2DirectoryEntry[]>();
+        const uncachedLeafSpans: RangeSpan[] = [];
+        for (const g of leafGroups.values()) {
+          const lk = `${this.cachePrefix}${opened.version}\0u64leaf:${g.pointer.offset}:${g.pointer.length}`;
+          const hit = this.u64LeafCache.peek(lk);
+          if (hit) {
+            cachedLeaves.set(lk, hit);
+            meter.cacheHits += 1;
+          } else {
+            uncachedLeafSpans.push({
+              offset: opened.header.leafDirsOffset + g.pointer.offset,
+              length: g.pointer.length,
+            });
+          }
         }
-        g.keys.push(k);
-      } else if (rootHit.tombstone) {
-        tombstones.add(k);
-      } else {
-        resolved.set(k, rootHit);
-      }
-    }
+        const prefetchedLeaves =
+          uncachedLeafSpans.length > 0
+            ? await this.readCoalescedSpans(uncachedLeafSpans, meter, options, bypassCache)
+            : new Map<string, Uint8Array>();
 
-    if (leafGroups.size > 0) {
-      // Pre-coalesce uncached leaf blocks!
-      const uncachedLeafSpans: RangeSpan[] = [];
-      for (const g of leafGroups.values()) {
-        const lk = `${this.cachePrefix}${opened.version}\0u64leaf:${g.pointer.offset}:${g.pointer.length}`;
-        if (!this.u64LeafCache.peek(lk)) {
-          uncachedLeafSpans.push({
-            offset: opened.header.leafDirsOffset + g.pointer.offset,
-            length: g.pointer.length,
-          });
-        }
-      }
-      const prefetchedLeaves =
-        uncachedLeafSpans.length > 0
-          ? await this.readCoalescedSpans(uncachedLeafSpans, meter, options)
-          : new Map<string, Uint8Array>();
-
-      for (const g of leafGroups.values()) {
-        const lk = `${this.cachePrefix}${opened.version}\0u64leaf:${g.pointer.offset}:${g.pointer.length}`;
-        let leaf = this.u64LeafCache.peek(lk);
-        if (!leaf) {
-          const spanKey = `${opened.header.leafDirsOffset + g.pointer.offset}:${g.pointer.length}`;
-          const raw = prefetchedLeaves.get(spanKey)!;
-          const decomp = await decompressBytes(
-            raw,
-            opened.header.internalCompression,
-            this.maxDecompressedBytes,
-            this.codecs,
-          );
-          leaf = decodeU64V2Directory(decomp, {
-            allowLeafPointers: false,
-            hasTombstones: opened.header.hasTombstones,
-            leafDirsLength: 0,
-            dataLength: opened.header.dataLength,
-            payloadCompressionId: opened.header.payloadCompressionId,
-          });
-          this.u64LeafCache.set(lk, leaf, Math.max(64, leaf.length * 40));
-        } else {
-          meter.cacheHits += 1;
-        }
-        for (const k of g.keys) {
-          const hit = lookupDirectory(leaf, k) as U64V2DirectoryEntry | null;
-          if (!hit) continue;
-          if (hit.tombstone) tombstones.add(k);
-          else resolved.set(k, hit);
+        for (const g of leafGroups.values()) {
+          const lk = `${this.cachePrefix}${opened.version}\0u64leaf:${g.pointer.offset}:${g.pointer.length}`;
+          let leaf = cachedLeaves.get(lk);
+          if (!leaf) {
+            const spanKey = `${opened.header.leafDirsOffset + g.pointer.offset}:${g.pointer.length}`;
+            const raw = prefetchedLeaves.get(spanKey)!;
+            const decomp = await decompressBytes(
+              raw,
+              opened.header.internalCompression,
+              this.maxDecompressedBytes,
+              this.codecs,
+            );
+            leaf = decodeU64V2Directory(decomp, {
+              allowLeafPointers: false,
+              hasTombstones: opened.header.hasTombstones,
+              leafDirsLength: 0,
+              dataLength: opened.header.dataLength,
+              payloadCompressionId: opened.header.payloadCompressionId,
+            });
+            this.u64LeafCache.set(lk, leaf, Math.max(64, leaf.length * 48));
+          }
+          for (const k of g.keys) {
+            const hit = lookupDirectory(leaf, k) as U64V2DirectoryEntry | null;
+            if (!hit) continue;
+            if (hit.tombstone) tombstones.add(k);
+            else resolved.set(k, hit);
+          }
         }
       }
-    }
 
-    if (resolved.size > 0) {
-      const spans: RangeSpan[] = [];
-      for (const e of resolved.values()) {
-        spans.push({ offset: opened.header.dataOffset + e.offset, length: e.length });
-      }
-      const rawMap = await this.readCoalescedSpans(spans, meter, options);
-      const decompCache = new Map<string, Uint8Array>();
-      for (const [k, e] of resolved) {
-        const sk = `${opened.header.dataOffset + e.offset}:${e.length}`;
-        let val = decompCache.get(sk);
-        if (!val) {
-          const raw = rawMap.get(sk)!;
-          meter.usefulBytes += raw.byteLength;
-          val = await decompressBytes(
-            raw,
-            opened.header.payloadCompression,
-            this.maxDecompressedBytes,
-            this.codecs,
-          );
-          decompCache.set(sk, val);
+      if (resolved.size > 0) {
+        const spans: RangeSpan[] = [];
+        for (const e of resolved.values()) {
+          spans.push({ offset: opened.header.dataOffset + e.offset, length: e.length });
         }
-        values.set(k, val);
+        const rawMap = await this.readCoalescedSpans(spans, meter, options, bypassCache);
+        const decompCache = new Map<string, Uint8Array>();
+        const usedOnce = new Set<string>();
+        const uniqueSpanKeys = new Set<string>();
+        for (const e of resolved.values()) {
+          uniqueSpanKeys.add(`${opened.header.dataOffset + e.offset}:${e.length}`);
+        }
+        await Promise.all(
+          Array.from(uniqueSpanKeys, async (sk) => {
+            const raw = rawMap.get(sk)!;
+            meter.usefulBytes += raw.byteLength;
+            const val = await decompressBytes(
+              raw,
+              opened.header.payloadCompression,
+              this.maxDecompressedBytes,
+              this.codecs,
+            );
+            decompCache.set(sk, val);
+          }),
+        );
+        for (const [k, e] of resolved) {
+          const sk = `${opened.header.dataOffset + e.offset}:${e.length}`;
+          const val = decompCache.get(sk)!;
+          if (usedOnce.has(sk) || opened.header.payloadCompression === "none") {
+            values.set(k, val.slice());
+          } else {
+            usedOnce.add(sk);
+            values.set(k, val);
+          }
+        }
       }
-    }
 
-    return { values, tombstones, filterRejections, stats: finalizeStats(1, meter, startMs) };
+      return { values, tombstones, filterRejections, stats: finalizeStats(1, meter, startMs) };
+    });
   }
 
   async has(keyInput: KeyInput, options?: ReadCallOptions): Promise<boolean> {
@@ -2200,94 +2537,137 @@ export class HexPackV2Reader {
   // --- Bytes / String Key Operations ---
 
   async getBytes(keyInput: BytesKeyInput, options?: ReadCallOptions): Promise<GetBytesResult> {
-    const startMs = nowMs();
-    const key = normalizeBytesKey(keyInput);
-    const meter: CallMeter = { httpRequests: 0, bytesFetched: 0, usefulBytes: 0, cacheHits: 0, spansRequested: 0 };
-    const opened = await this.open(meter, options?.signal);
-    if (opened.header.keyModeId !== KEY_MODE_BYTES) {
-      throw new HexPackError("INVALID_ARGUMENT", "Archive uses keyMode='uint64'; call get() instead");
-    }
-
-    if (opened.filter && !opened.filter.mightContainBytes(key)) {
-      return {
-        key,
-        value: null,
-        tombstone: false,
-        filterRejected: true,
-        stats: finalizeStats(opened.header.mode, meter, startMs),
-      };
-    }
-
-    if (opened.header.mode === MODE_WHOLE) {
-      const arr = opened.bytesWholeEntries!;
-      let lo = 0;
-      let hi = arr.length - 1;
-      while (lo <= hi) {
-        const mid = (lo + hi) >>> 1;
-        const cmp = compareBytes(arr[mid]!.key, key);
-        if (cmp === 0) {
-          const hit = arr[mid]!;
-          if (hit.value) meter.usefulBytes += hit.value.byteLength;
-          return {
-            key,
-            value: hit.value,
-            tombstone: hit.tombstone,
-            filterRejected: false,
-            stats: finalizeStats(0, meter, startMs),
-          };
-        }
-        if (cmp < 0) lo = mid + 1;
-        else hi = mid - 1;
+    return this.runWithStaleRetry(async (bypassCache) => {
+      const startMs = nowMs();
+      const key = normalizeBytesKey(keyInput);
+      const meter: CallMeter = { httpRequests: 0, bytesFetched: 0, usefulBytes: 0, cacheHits: 0, spansRequested: 0 };
+      const opened = await this.open(meter, options?.signal, bypassCache);
+      if (opened.header.keyModeId !== KEY_MODE_BYTES) {
+        throw new HexPackError("INVALID_ARGUMENT", "Archive uses keyMode='uint64'; call get() instead");
       }
-      return { key, value: null, tombstone: false, filterRejected: false, stats: finalizeStats(0, meter, startMs) };
-    }
 
-    let entry = lookupBytesDirectory(opened.bytesRootDir!, key);
-    if (!entry) {
-      return { key, value: null, tombstone: false, filterRejected: false, stats: finalizeStats(1, meter, startMs) };
-    }
-    if (entry.isLeafPointer) {
-      const leaf = await this.loadBytesLeaf(opened, entry, meter, options?.signal);
-      entry = lookupBytesDirectory(leaf, key);
+      if (opened.filter && !opened.filter.mightContainBytes(key)) {
+        return {
+          key,
+          value: null,
+          tombstone: false,
+          filterRejected: true,
+          stats: finalizeStats(opened.header.mode, meter, startMs),
+        };
+      }
+
+      if (opened.header.mode === MODE_WHOLE) {
+        const arr = opened.bytesWholeEntries!;
+        let lo = 0;
+        let hi = arr.length - 1;
+        while (lo <= hi) {
+          const mid = (lo + hi) >>> 1;
+          const cmp = compareBytes(arr[mid]!.key, key);
+          if (cmp === 0) {
+            const hit = arr[mid]!;
+            if (hit.value) meter.usefulBytes += hit.value.byteLength;
+            return {
+              key,
+              value: hit.value ? hit.value.slice() : null,
+              tombstone: hit.tombstone,
+              filterRejected: false,
+              stats: finalizeStats(0, meter, startMs),
+            };
+          }
+          if (cmp < 0) lo = mid + 1;
+          else hi = mid - 1;
+        }
+        return { key, value: null, tombstone: false, filterRejected: false, stats: finalizeStats(0, meter, startMs) };
+      }
+
+      let entry = lookupBytesDirectory(opened.bytesRootDir!, key);
       if (!entry) {
         return { key, value: null, tombstone: false, filterRejected: false, stats: finalizeStats(1, meter, startMs) };
       }
-    }
-    if (entry.tombstone) {
-      return { key, value: null, tombstone: true, filterRejected: false, stats: finalizeStats(1, meter, startMs) };
-    }
+      if (entry.isLeafPointer) {
+        const leaf = await this.loadBytesLeaf(opened, entry, meter, options?.signal, bypassCache);
+        entry = lookupBytesDirectory(leaf, key);
+        if (!entry) {
+          return { key, value: null, tombstone: false, filterRejected: false, stats: finalizeStats(1, meter, startMs) };
+        }
+      }
+      if (entry.tombstone) {
+        return { key, value: null, tombstone: true, filterRejected: false, stats: finalizeStats(1, meter, startMs) };
+      }
 
-    const raw = await this.readSpan(opened.header.dataOffset + entry.offset, entry.length, meter, options?.signal);
-    meter.usefulBytes += raw.byteLength;
-    const value = await decompressBytes(
-      raw,
-      opened.header.payloadCompression,
-      this.maxDecompressedBytes,
-      this.codecs,
-    );
-    return { key, value, tombstone: false, filterRejected: false, stats: finalizeStats(1, meter, startMs) };
+      const raw = await this.readSpan(
+        opened.header.dataOffset + entry.offset,
+        entry.length,
+        meter,
+        options?.signal,
+        bypassCache,
+      );
+      meter.usefulBytes += raw.byteLength;
+      const value = await decompressBytes(
+        raw,
+        opened.header.payloadCompression,
+        this.maxDecompressedBytes,
+        this.codecs,
+      );
+      return {
+        key,
+        value: opened.header.payloadCompression === "none" ? value.slice() : value,
+        tombstone: false,
+        filterRejected: false,
+        stats: finalizeStats(1, meter, startMs),
+      };
+    });
   }
 
   async getManyBytes(keysInput: Iterable<BytesKeyInput>, options?: ReadCallOptions): Promise<GetManyBytesResult> {
-    const startMs = nowMs();
-    const keys: Uint8Array[] = [];
-    for (const k of keysInput) keys.push(normalizeBytesKey(k));
-    const meter: CallMeter = { httpRequests: 0, bytesFetched: 0, usefulBytes: 0, cacheHits: 0, spansRequested: 0 };
-    const opened = await this.open(meter, options?.signal);
-    if (opened.header.keyModeId !== KEY_MODE_BYTES) {
-      throw new HexPackError("INVALID_ARGUMENT", "Archive uses keyMode='uint64'; call getMany() instead");
-    }
+    return this.runWithStaleRetry(async (bypassCache) => {
+      const startMs = nowMs();
+      const keys: Uint8Array[] = [];
+      for (const k of keysInput) keys.push(normalizeBytesKey(k));
+      const meter: CallMeter = { httpRequests: 0, bytesFetched: 0, usefulBytes: 0, cacheHits: 0, spansRequested: 0 };
+      const opened = await this.open(meter, options?.signal, bypassCache);
+      if (opened.header.keyModeId !== KEY_MODE_BYTES) {
+        throw new HexPackError("INVALID_ARGUMENT", "Archive uses keyMode='uint64'; call getMany() instead");
+      }
 
-    let filterRejections = 0;
-    const results: Array<{
-      key: Uint8Array;
-      value: Uint8Array | null;
-      tombstone: boolean;
-      filterRejected: boolean;
-    }> = keys.map((key) => ({ key, value: null, tombstone: false, filterRejected: false }));
+      let filterRejections = 0;
+      const results: Array<{
+        key: Uint8Array;
+        value: Uint8Array | null;
+        tombstone: boolean;
+        filterRejected: boolean;
+      }> = keys.map((key) => ({ key, value: null, tombstone: false, filterRejected: false }));
 
-    if (opened.header.mode === MODE_WHOLE) {
-      const arr = opened.bytesWholeEntries!;
+      if (opened.header.mode === MODE_WHOLE) {
+        const arr = opened.bytesWholeEntries!;
+        for (let i = 0; i < keys.length; i += 1) {
+          const key = keys[i]!;
+          if (opened.filter && !opened.filter.mightContainBytes(key)) {
+            results[i]!.filterRejected = true;
+            filterRejections += 1;
+            continue;
+          }
+          let lo = 0;
+          let hi = arr.length - 1;
+          while (lo <= hi) {
+            const mid = (lo + hi) >>> 1;
+            const cmp = compareBytes(arr[mid]!.key, key);
+            if (cmp === 0) {
+              results[i]!.value = arr[mid]!.value ? arr[mid]!.value!.slice() : null;
+              results[i]!.tombstone = arr[mid]!.tombstone;
+              if (arr[mid]!.value) meter.usefulBytes += arr[mid]!.value!.byteLength;
+              break;
+            }
+            if (cmp < 0) lo = mid + 1;
+            else hi = mid - 1;
+          }
+        }
+        return { results, filterRejections, stats: finalizeStats(0, meter, startMs) };
+      }
+
+      const leafGroups = new Map<string, { pointer: BytesDirectoryEntry; indices: number[] }>();
+      const resolvedIndices: Array<{ idx: number; entry: BytesDirectoryEntry }> = [];
+
       for (let i = 0; i < keys.length; i += 1) {
         const key = keys[i]!;
         if (opened.filter && !opened.filter.mightContainBytes(key)) {
@@ -2295,124 +2675,113 @@ export class HexPackV2Reader {
           filterRejections += 1;
           continue;
         }
-        let lo = 0;
-        let hi = arr.length - 1;
-        while (lo <= hi) {
-          const mid = (lo + hi) >>> 1;
-          const cmp = compareBytes(arr[mid]!.key, key);
-          if (cmp === 0) {
-            results[i]!.value = arr[mid]!.value;
-            results[i]!.tombstone = arr[mid]!.tombstone;
-            if (arr[mid]!.value) meter.usefulBytes += arr[mid]!.value!.byteLength;
-            break;
+        const hit = lookupBytesDirectory(opened.bytesRootDir!, key);
+        if (!hit) continue;
+        if (hit.isLeafPointer) {
+          const lk = `${hit.offset}:${hit.length}`;
+          let g = leafGroups.get(lk);
+          if (!g) {
+            g = { pointer: hit, indices: [] };
+            leafGroups.set(lk, g);
           }
-          if (cmp < 0) lo = mid + 1;
-          else hi = mid - 1;
-        }
-      }
-      return { results, filterRejections, stats: finalizeStats(0, meter, startMs) };
-    }
-
-    const leafGroups = new Map<string, { pointer: BytesDirectoryEntry; indices: number[] }>();
-    const resolvedIndices: Array<{ idx: number; entry: BytesDirectoryEntry }> = [];
-
-    for (let i = 0; i < keys.length; i += 1) {
-      const key = keys[i]!;
-      if (opened.filter && !opened.filter.mightContainBytes(key)) {
-        results[i]!.filterRejected = true;
-        filterRejections += 1;
-        continue;
-      }
-      const hit = lookupBytesDirectory(opened.bytesRootDir!, key);
-      if (!hit) continue;
-      if (hit.isLeafPointer) {
-        const lk = `${hit.offset}:${hit.length}`;
-        let g = leafGroups.get(lk);
-        if (!g) {
-          g = { pointer: hit, indices: [] };
-          leafGroups.set(lk, g);
-        }
-        g.indices.push(i);
-      } else if (hit.tombstone) {
-        results[i]!.tombstone = true;
-      } else {
-        resolvedIndices.push({ idx: i, entry: hit });
-      }
-    }
-
-    if (leafGroups.size > 0) {
-      const uncachedSpans: RangeSpan[] = [];
-      for (const g of leafGroups.values()) {
-        const lk = `${this.cachePrefix}${opened.version}\0bleaf:${g.pointer.offset}:${g.pointer.length}`;
-        if (!this.bytesLeafCache.peek(lk)) {
-          uncachedSpans.push({
-            offset: opened.header.leafDirsOffset + g.pointer.offset,
-            length: g.pointer.length,
-          });
-        }
-      }
-      const fetchedLeaves =
-        uncachedSpans.length > 0
-          ? await this.readCoalescedSpans(uncachedSpans, meter, options)
-          : new Map<string, Uint8Array>();
-
-      for (const g of leafGroups.values()) {
-        const lk = `${this.cachePrefix}${opened.version}\0bleaf:${g.pointer.offset}:${g.pointer.length}`;
-        let leaf = this.bytesLeafCache.peek(lk);
-        if (!leaf) {
-          const sk = `${opened.header.leafDirsOffset + g.pointer.offset}:${g.pointer.length}`;
-          const decomp = await decompressBytes(
-            fetchedLeaves.get(sk)!,
-            opened.header.internalCompression,
-            this.maxDecompressedBytes,
-            this.codecs,
-          );
-          leaf = decodeBytesDirectory(decomp, {
-            allowLeafPointers: false,
-            hasTombstones: opened.header.hasTombstones,
-            leafDirsLength: 0,
-            dataLength: opened.header.dataLength,
-            payloadCompressionId: opened.header.payloadCompressionId,
-          });
-          this.bytesLeafCache.set(lk, leaf, Math.max(64, leaf.length * 48));
+          g.indices.push(i);
+        } else if (hit.tombstone) {
+          results[i]!.tombstone = true;
         } else {
-          meter.cacheHits += 1;
-        }
-        for (const idx of g.indices) {
-          const hit = lookupBytesDirectory(leaf, keys[idx]!);
-          if (!hit) continue;
-          if (hit.tombstone) results[idx]!.tombstone = true;
-          else resolvedIndices.push({ idx, entry: hit });
+          resolvedIndices.push({ idx: i, entry: hit });
         }
       }
-    }
 
-    if (resolvedIndices.length > 0) {
-      const spans = resolvedIndices.map(({ entry }) => ({
-        offset: opened.header.dataOffset + entry.offset,
-        length: entry.length,
-      }));
-      const rawMap = await this.readCoalescedSpans(spans, meter, options);
-      const decompCache = new Map<string, Uint8Array>();
-      for (const { idx, entry } of resolvedIndices) {
-        const sk = `${opened.header.dataOffset + entry.offset}:${entry.length}`;
-        let val = decompCache.get(sk);
-        if (!val) {
-          const raw = rawMap.get(sk)!;
-          meter.usefulBytes += raw.byteLength;
-          val = await decompressBytes(
-            raw,
-            opened.header.payloadCompression,
-            this.maxDecompressedBytes,
-            this.codecs,
-          );
-          decompCache.set(sk, val);
+      if (leafGroups.size > 0) {
+        // Retain peeked leaves locally to eliminate TOCTOU LRU eviction races!
+        const cachedLeaves = new Map<string, readonly BytesDirectoryEntry[]>();
+        const uncachedSpans: RangeSpan[] = [];
+        for (const g of leafGroups.values()) {
+          const lk = `${this.cachePrefix}${opened.version}\0bleaf:${g.pointer.offset}:${g.pointer.length}`;
+          const hit = this.bytesLeafCache.peek(lk);
+          if (hit) {
+            cachedLeaves.set(lk, hit);
+            meter.cacheHits += 1;
+          } else {
+            uncachedSpans.push({
+              offset: opened.header.leafDirsOffset + g.pointer.offset,
+              length: g.pointer.length,
+            });
+          }
         }
-        results[idx]!.value = val;
-      }
-    }
+        const fetchedLeaves =
+          uncachedSpans.length > 0
+            ? await this.readCoalescedSpans(uncachedSpans, meter, options, bypassCache)
+            : new Map<string, Uint8Array>();
 
-    return { results, filterRejections, stats: finalizeStats(1, meter, startMs) };
+        for (const g of leafGroups.values()) {
+          const lk = `${this.cachePrefix}${opened.version}\0bleaf:${g.pointer.offset}:${g.pointer.length}`;
+          let leaf = cachedLeaves.get(lk);
+          if (!leaf) {
+            const sk = `${opened.header.leafDirsOffset + g.pointer.offset}:${g.pointer.length}`;
+            const decomp = await decompressBytes(
+              fetchedLeaves.get(sk)!,
+              opened.header.internalCompression,
+              this.maxDecompressedBytes,
+              this.codecs,
+            );
+            leaf = decodeBytesDirectory(decomp, {
+              allowLeafPointers: false,
+              hasTombstones: opened.header.hasTombstones,
+              leafDirsLength: 0,
+              dataLength: opened.header.dataLength,
+              payloadCompressionId: opened.header.payloadCompressionId,
+            });
+            this.bytesLeafCache.set(lk, leaf, Math.max(64, leaf.length * 128));
+          }
+          for (const idx of g.indices) {
+            const hit = lookupBytesDirectory(leaf, keys[idx]!);
+            if (!hit) continue;
+            if (hit.tombstone) results[idx]!.tombstone = true;
+            else resolvedIndices.push({ idx, entry: hit });
+          }
+        }
+      }
+
+      if (resolvedIndices.length > 0) {
+        const spans = resolvedIndices.map(({ entry }) => ({
+          offset: opened.header.dataOffset + entry.offset,
+          length: entry.length,
+        }));
+        const rawMap = await this.readCoalescedSpans(spans, meter, options, bypassCache);
+        const decompCache = new Map<string, Uint8Array>();
+        const usedOnce = new Set<string>();
+        const uniqueSpanKeys = new Set<string>();
+        for (const { entry } of resolvedIndices) {
+          uniqueSpanKeys.add(`${opened.header.dataOffset + entry.offset}:${entry.length}`);
+        }
+        await Promise.all(
+          Array.from(uniqueSpanKeys, async (sk) => {
+            const raw = rawMap.get(sk)!;
+            meter.usefulBytes += raw.byteLength;
+            const val = await decompressBytes(
+              raw,
+              opened.header.payloadCompression,
+              this.maxDecompressedBytes,
+              this.codecs,
+            );
+            decompCache.set(sk, val);
+          }),
+        );
+        for (const { idx, entry } of resolvedIndices) {
+          const sk = `${opened.header.dataOffset + entry.offset}:${entry.length}`;
+          const val = decompCache.get(sk)!;
+          if (usedOnce.has(sk) || opened.header.payloadCompression === "none") {
+            results[idx]!.value = val.slice();
+          } else {
+            usedOnce.add(sk);
+            results[idx]!.value = val;
+          }
+        }
+      }
+
+      return { results, filterRejections, stats: finalizeStats(1, meter, startMs) };
+    });
   }
 
   async hasBytes(keyInput: BytesKeyInput, options?: ReadCallOptions): Promise<boolean> {
@@ -2471,98 +2840,105 @@ export class HexPackV2Reader {
     prefixInput: BytesKeyInput,
     options?: ScanPrefixOptions,
   ): Promise<{ entries: readonly BytesKeyValueOrTombstoneEntry[]; stats: ReadStats }> {
-    const startMs = nowMs();
-    const prefix = normalizeBytesKey(prefixInput);
-    const upper = prefixUpperBound(prefix);
-    const limit = options?.limit ?? Number.POSITIVE_INFINITY;
-    const includeTombstones = options?.includeTombstones ?? false;
-    const meter: CallMeter = { httpRequests: 0, bytesFetched: 0, usefulBytes: 0, cacheHits: 0, spansRequested: 0 };
-    const opened = await this.open(meter, options?.signal);
-    if (opened.header.keyModeId !== KEY_MODE_BYTES) {
-      throw new HexPackError("INVALID_ARGUMENT", "scanPrefix() requires keyMode='bytes'");
+    const rawLimit = options?.limit;
+    if (rawLimit !== undefined && (!Number.isFinite(rawLimit) || rawLimit < 0 || !Number.isInteger(rawLimit))) {
+      throw new HexPackError("INVALID_ARGUMENT", `limit must be a non-negative integer, got ${rawLimit}`);
     }
-    if (limit === 0) {
-      return { entries: [], stats: finalizeStats(opened.header.mode, meter, startMs) };
-    }
-
-    if (opened.header.mode === MODE_WHOLE) {
-      const arr = opened.bytesWholeEntries!;
-      // Binary search first key >= prefix
-      let lo = 0;
-      let hi = arr.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        if (compareBytes(arr[mid]!.key, prefix) < 0) lo = mid + 1;
-        else hi = mid;
+    return this.runWithStaleRetry(async (bypassCache) => {
+      const startMs = nowMs();
+      const prefix = normalizeBytesKey(prefixInput);
+      const upper = prefixUpperBound(prefix);
+      const limit = rawLimit ?? Number.POSITIVE_INFINITY;
+      const includeTombstones = options?.includeTombstones ?? false;
+      const meter: CallMeter = { httpRequests: 0, bytesFetched: 0, usefulBytes: 0, cacheHits: 0, spansRequested: 0 };
+      const opened = await this.open(meter, options?.signal, bypassCache);
+      if (opened.header.keyModeId !== KEY_MODE_BYTES) {
+        throw new HexPackError("INVALID_ARGUMENT", "scanPrefix() requires keyMode='bytes'");
       }
-      const out: BytesKeyValueOrTombstoneEntry[] = [];
-      for (let i = lo; i < arr.length && out.length < limit; i += 1) {
-        const e = arr[i]!;
-        if (!bytesHasPrefix(e.key, prefix)) break;
-        if (e.tombstone && !includeTombstones) continue;
-        if (e.value) meter.usefulBytes += e.value.byteLength;
-        out.push({ key: e.key, value: e.value, tombstone: e.tombstone });
+      if (limit === 0) {
+        return { entries: [], stats: finalizeStats(opened.header.mode, meter, startMs) };
       }
-      return { entries: out, stats: finalizeStats(0, meter, startMs) };
-    }
 
-    // Mode 1: find overlapping root entries / leaf pointers in `[prefix, upper)`
-    const rootHits = findBytesDirectoryRange(opened.bytesRootDir!, prefix, upper, true, false);
-    const matchedDirEntries: BytesDirectoryEntry[] = [];
-
-    for (const rh of rootHits) {
-      if (matchedDirEntries.length >= limit) break;
-      if (rh.isLeafPointer) {
-        const leaf = await this.loadBytesLeaf(opened, rh, meter, options?.signal);
-        const leafHits = findBytesDirectoryRange(leaf, prefix, upper, true, false);
-        for (const lh of leafHits) {
-          if (!bytesHasPrefix(lh.key, prefix)) continue;
-          if (lh.tombstone && !includeTombstones) continue;
-          matchedDirEntries.push(lh);
-          if (matchedDirEntries.length >= limit) break;
+      if (opened.header.mode === MODE_WHOLE) {
+        const arr = opened.bytesWholeEntries!;
+        let lo = 0;
+        let hi = arr.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (compareBytes(arr[mid]!.key, prefix) < 0) lo = mid + 1;
+          else hi = mid;
         }
-      } else {
-        if (!bytesHasPrefix(rh.key, prefix)) continue;
-        if (rh.tombstone && !includeTombstones) continue;
-        matchedDirEntries.push(rh);
+        const out: BytesKeyValueOrTombstoneEntry[] = [];
+        for (let i = lo; i < arr.length && out.length < limit; i += 1) {
+          const e = arr[i]!;
+          if (!bytesHasPrefix(e.key, prefix)) break;
+          if (e.tombstone && !includeTombstones) continue;
+          if (e.value) meter.usefulBytes += e.value.byteLength;
+          out.push({ key: e.key, value: e.value ? e.value.slice() : null, tombstone: e.tombstone });
+        }
+        return { entries: out, stats: finalizeStats(0, meter, startMs) };
       }
-    }
 
-    const spans: RangeSpan[] = [];
-    for (const e of matchedDirEntries) {
-      if (!e.tombstone) {
-        spans.push({ offset: opened.header.dataOffset + e.offset, length: e.length });
-      }
-    }
-    const rawMap =
-      spans.length > 0
-        ? await this.readCoalescedSpans(spans, meter, options)
-        : new Map<string, Uint8Array>();
+      const rootHits = findBytesDirectoryRange(opened.bytesRootDir!, prefix, upper, true, false);
+      const matchedDirEntries: BytesDirectoryEntry[] = [];
 
-    const decompCache = new Map<string, Uint8Array>();
-    const out: BytesKeyValueOrTombstoneEntry[] = [];
-    for (const e of matchedDirEntries) {
-      if (e.tombstone) {
-        out.push({ key: e.key, value: null, tombstone: true });
-        continue;
+      for (const rh of rootHits) {
+        if (matchedDirEntries.length >= limit) break;
+        if (rh.isLeafPointer) {
+          const leaf = await this.loadBytesLeaf(opened, rh, meter, options?.signal, bypassCache);
+          const leafHits = findBytesDirectoryRange(leaf, prefix, upper, true, false);
+          for (const lh of leafHits) {
+            if (!bytesHasPrefix(lh.key, prefix)) continue;
+            if (lh.tombstone && !includeTombstones) continue;
+            matchedDirEntries.push(lh);
+            if (matchedDirEntries.length >= limit) break;
+          }
+        } else {
+          if (!bytesHasPrefix(rh.key, prefix)) continue;
+          if (rh.tombstone && !includeTombstones) continue;
+          matchedDirEntries.push(rh);
+        }
       }
-      const sk = `${opened.header.dataOffset + e.offset}:${e.length}`;
-      let val = decompCache.get(sk);
-      if (!val) {
-        const raw = rawMap.get(sk)!;
-        meter.usefulBytes += raw.byteLength;
-        val = await decompressBytes(
-          raw,
-          opened.header.payloadCompression,
-          this.maxDecompressedBytes,
-          this.codecs,
-        );
-        decompCache.set(sk, val);
-      }
-      out.push({ key: e.key, value: val, tombstone: false });
-    }
 
-    return { entries: out, stats: finalizeStats(1, meter, startMs) };
+      const spans: RangeSpan[] = [];
+      for (const e of matchedDirEntries) {
+        if (!e.tombstone) {
+          spans.push({ offset: opened.header.dataOffset + e.offset, length: e.length });
+        }
+      }
+      const rawMap =
+        spans.length > 0
+          ? await this.readCoalescedSpans(spans, meter, options, bypassCache)
+          : new Map<string, Uint8Array>();
+
+      const decompCache = new Map<string, Uint8Array>();
+      const usedOnce = new Set<string>();
+      const out: BytesKeyValueOrTombstoneEntry[] = [];
+      for (const e of matchedDirEntries) {
+        if (e.tombstone) {
+          out.push({ key: e.key, value: null, tombstone: true });
+          continue;
+        }
+        const sk = `${opened.header.dataOffset + e.offset}:${e.length}`;
+        let val = decompCache.get(sk);
+        if (!val) {
+          const raw = rawMap.get(sk)!;
+          meter.usefulBytes += raw.byteLength;
+          val = await decompressBytes(
+            raw,
+            opened.header.payloadCompression,
+            this.maxDecompressedBytes,
+            this.codecs,
+          );
+          decompCache.set(sk, val);
+        }
+        const copy = usedOnce.has(sk) || opened.header.payloadCompression === "none" ? val.slice() : val;
+        usedOnce.add(sk);
+        out.push({ key: e.key, value: copy, tombstone: false });
+      }
+
+      return { entries: out, stats: finalizeStats(1, meter, startMs) };
+    });
   }
 
   /** Ordered range scan for `uint64` archives (including optional tombstones for layered merge). */
@@ -2592,7 +2968,7 @@ export class HexPackV2Reader {
         if (k > maxKey) break;
         if (hit.tombstone && !includeTombstones) continue;
         if (hit.value) meter.usefulBytes += hit.value.byteLength;
-        out.push({ key: k, value: hit.value, tombstone: hit.tombstone });
+        out.push({ key: k, value: hit.value ? hit.value.slice() : null, tombstone: hit.tombstone });
         if (out.length >= limit) break;
       }
       return { entries: out, stats: finalizeStats(0, meter, startMs) };
@@ -2626,6 +3002,7 @@ export class HexPackV2Reader {
     const rawMap =
       spans.length > 0 ? await this.readCoalescedSpans(spans, meter, options) : new Map<string, Uint8Array>();
     const decompCache = new Map<string, Uint8Array>();
+    const usedOnce = new Set<string>();
     const out: Array<{ key: bigint; value: Uint8Array | null; tombstone: boolean }> = [];
     for (const { key, entry } of expanded) {
       if (entry.tombstone) {
@@ -2640,7 +3017,9 @@ export class HexPackV2Reader {
         val = await decompressBytes(raw, opened.header.payloadCompression, this.maxDecompressedBytes, this.codecs);
         decompCache.set(sk, val);
       }
-      out.push({ key, value: val, tombstone: false });
+      const copy = usedOnce.has(sk) || opened.header.payloadCompression === "none" ? val.slice() : val;
+      usedOnce.add(sk);
+      out.push({ key, value: copy, tombstone: false });
     }
     return { entries: out, stats: finalizeStats(1, meter, startMs) };
   }
@@ -2717,26 +3096,55 @@ export class HexPackV2Reader {
     let rootEntryCount: number;
     let leafDirectoryCount = 0;
     let verifiedEntries = 0;
+    let verifiedTombstones = 0;
 
     if (opened.header.mode === MODE_WHOLE) {
       verifiedEntries = opened.header.entryCount;
       rootEntryCount = opened.header.entryCount;
+      if (opened.header.keyModeId === KEY_MODE_UINT64) {
+        for (const [k, v] of opened.u64WholeMap!) {
+          if (v.tombstone) verifiedTombstones += 1;
+          if (opened.filter && !opened.filter.mightContainU64(k)) {
+            issues.push(`Filter false negative on u64 key 0x${k.toString(16)}`);
+            break;
+          }
+        }
+      } else {
+        for (const e of opened.bytesWholeEntries!) {
+          if (e.tombstone) verifiedTombstones += 1;
+          if (opened.filter && !opened.filter.mightContainBytes(e.key)) {
+            issues.push("Filter false negative on byte key");
+            break;
+          }
+        }
+      }
     } else if (opened.header.keyModeId === KEY_MODE_UINT64) {
       rootEntryCount = opened.u64RootDir!.length;
-      const seenBlobs = new Set<string>();
+      const seenBlobs = new Map<string, RangeSpan>();
       for (const re of opened.u64RootDir!) {
         const items =
           re.runLength === 0
             ? ((leafDirectoryCount += 1), await this.loadU64Leaf(opened, re, meter, options?.signal))
             : [re];
+        if (re.runLength === 0 && items.length === 0) {
+          issues.push("Empty u64 leaf directory block");
+        }
         for (const e of items) {
           verifiedEntries += e.runLength;
-          if (options?.deep && !e.tombstone) {
+          if (e.tombstone) {
+            verifiedTombstones += e.runLength;
+          } else {
             const bk = `${e.offset}:${e.length}`;
             if (!seenBlobs.has(bk)) {
-              seenBlobs.add(bk);
-              const raw = await this.readSpan(opened.header.dataOffset + e.offset, e.length, meter, options?.signal);
-              await decompressBytes(raw, opened.header.payloadCompression, this.maxDecompressedBytes, this.codecs);
+              seenBlobs.set(bk, { offset: opened.header.dataOffset + e.offset, length: e.length });
+            }
+          }
+          if (opened.filter) {
+            for (let i = 0; i < e.runLength; i += 1) {
+              if (!opened.filter.mightContainU64(e.key + BigInt(i))) {
+                issues.push(`Filter false negative on u64 key 0x${(e.key + BigInt(i)).toString(16)}`);
+                break;
+              }
             }
           }
         }
@@ -2744,29 +3152,67 @@ export class HexPackV2Reader {
       if (verifiedEntries !== opened.header.entryCount) {
         issues.push(`Verified entry count (${verifiedEntries}) != header (${opened.header.entryCount})`);
       }
+      if (seenBlobs.size !== opened.header.uniquePayloadCount) {
+        issues.push(`Unique blob count (${seenBlobs.size}) != header (${opened.header.uniquePayloadCount})`);
+      }
+      if (options?.deep && seenBlobs.size > 0) {
+        const rawMap = await this.readCoalescedSpans(
+          Array.from(seenBlobs.values()),
+          meter,
+          { signal: options.signal, maxSpanBytes: 8 * 1024 * 1024, maxRequests: 64 },
+        );
+        for (const sp of seenBlobs.values()) {
+          const raw = rawMap.get(`${sp.offset}:${sp.length}`)!;
+          await decompressBytes(raw, opened.header.payloadCompression, this.maxDecompressedBytes, this.codecs);
+        }
+      }
     } else {
       rootEntryCount = opened.bytesRootDir!.length;
-      const seenBlobs = new Set<string>();
+      const seenBlobs = new Map<string, RangeSpan>();
       for (const re of opened.bytesRootDir!) {
         const items =
           re.isLeafPointer
             ? ((leafDirectoryCount += 1), await this.loadBytesLeaf(opened, re, meter, options?.signal))
             : [re];
+        if (re.isLeafPointer && items.length === 0) {
+          issues.push("Empty byte leaf directory block");
+        }
         for (const e of items) {
           verifiedEntries += 1;
-          if (options?.deep && !e.tombstone) {
+          if (e.tombstone) {
+            verifiedTombstones += 1;
+          } else {
             const bk = `${e.offset}:${e.length}`;
             if (!seenBlobs.has(bk)) {
-              seenBlobs.add(bk);
-              const raw = await this.readSpan(opened.header.dataOffset + e.offset, e.length, meter, options?.signal);
-              await decompressBytes(raw, opened.header.payloadCompression, this.maxDecompressedBytes, this.codecs);
+              seenBlobs.set(bk, { offset: opened.header.dataOffset + e.offset, length: e.length });
             }
+          }
+          if (opened.filter && !opened.filter.mightContainBytes(e.key)) {
+            issues.push("Filter false negative on byte key");
           }
         }
       }
       if (verifiedEntries !== opened.header.entryCount) {
         issues.push(`Verified byte entry count (${verifiedEntries}) != header (${opened.header.entryCount})`);
       }
+      if (seenBlobs.size !== opened.header.uniquePayloadCount) {
+        issues.push(`Unique blob count (${seenBlobs.size}) != header (${opened.header.uniquePayloadCount})`);
+      }
+      if (options?.deep && seenBlobs.size > 0) {
+        const rawMap = await this.readCoalescedSpans(
+          Array.from(seenBlobs.values()),
+          meter,
+          { signal: options.signal, maxSpanBytes: 8 * 1024 * 1024, maxRequests: 64 },
+        );
+        for (const sp of seenBlobs.values()) {
+          const raw = rawMap.get(`${sp.offset}:${sp.length}`)!;
+          await decompressBytes(raw, opened.header.payloadCompression, this.maxDecompressedBytes, this.codecs);
+        }
+      }
+    }
+
+    if (verifiedTombstones !== opened.header.tombstoneCount) {
+      issues.push(`Verified tombstone count (${verifiedTombstones}) != header (${opened.header.tombstoneCount})`);
     }
 
     return {

@@ -2,6 +2,7 @@ import { compareBytes, normalizeBytesKey, type BytesKeyInput } from "./bytes-dir
 import { decompressBytes } from "./compression.js";
 import { encodePack } from "./encoder.js";
 import { HexPackError } from "./errors.js";
+import { resolveKeyKindId } from "./header.js";
 import { parseKey } from "./keys.js";
 import {
   DEFAULT_MAX_DECOMPRESSED_BYTES,
@@ -32,6 +33,11 @@ export interface SplicePackOptions {
   readonly deletes?: Iterable<KeyInput | BytesKeyInput> | undefined;
   /** Emit `"hpk2"` (default) or `"hpk1"` (`uint64` keyMode only). */
   readonly targetFormat?: "hpk2" | "hpk1" | undefined;
+  /**
+   * Preserve existing tombstones from an `HPK2` base archive (useful when splicing a delta archive
+   * rather than compacting a base archive). Defaults to `false` (strips tombstones during compaction).
+   */
+  readonly preserveTombstones?: boolean | undefined;
   /**
    * Optional encoding overrides. By default `payloadCompression` and `keyMode` inherit from `base`
    * so all unchanged Mode-1 payloads splice with ZERO decompression and ZERO recompression.
@@ -74,15 +80,19 @@ function bytesKeyMapKey(bytes: Uint8Array): string {
  */
 export async function splicePack(options: SplicePackOptions): Promise<SplicePackResult> {
   const targetFormat = options.targetFormat ?? "hpk2";
+  const preserveTombstones = Boolean(options.preserveTombstones) && targetFormat === "hpk2";
+  const readerOpts = options.encodeOptions?.codecs ? { codecs: options.encodeOptions.codecs } : undefined;
   const reader =
     options.base instanceof HexPackV2Reader
       ? options.base
       : options.base instanceof Uint8Array
-        ? HexPackV2Reader.fromBuffer(options.base)
-        : new HexPackV2Reader(options.base);
+        ? HexPackV2Reader.fromBuffer(options.base, readerOpts)
+        : new HexPackV2Reader(options.base, readerOpts);
 
   const rawDump = await reader.readAllEntriesRaw(options.signal);
   const baseHeader = rawDump.header;
+  const baseMetadata =
+    options.encodeOptions?.metadata === undefined ? await reader.getMetadataBytes(options.signal) : undefined;
   const keyModeId = baseHeader.keyModeId;
 
   if (targetFormat === "hpk1" && keyModeId !== KEY_MODE_UINT64) {
@@ -94,6 +104,7 @@ export async function splicePack(options: SplicePackOptions): Promise<SplicePack
     (baseHeader.mode === MODE_INDEXED ? baseHeader.payloadCompression : "gzip");
   const canZeroRecompress =
     baseHeader.mode === MODE_INDEXED && payloadCompression === baseHeader.payloadCompression;
+  const forceIndexed = canZeroRecompress && payloadCompression !== "none";
 
   let reusedEntries = 0;
   let upsertedEntries = 0;
@@ -135,7 +146,12 @@ export async function splicePack(options: SplicePackOptions): Promise<SplicePack
 
     const finalEntries: PackV2U64EntryInput[] = [];
     for (const baseEntry of rawDump.u64Entries ?? []) {
-      if (baseEntry.tombstone) continue;
+      if (baseEntry.tombstone) {
+        if (preserveTombstones && !deleteSet.has(baseEntry.key) && !upsertMap.has(baseEntry.key)) {
+          finalEntries.push({ key: baseEntry.key, tombstone: true });
+        }
+        continue;
+      }
       if (deleteSet.has(baseEntry.key)) {
         deletedEntries += 1;
         continue;
@@ -175,26 +191,31 @@ export async function splicePack(options: SplicePackOptions): Promise<SplicePack
       finalEntries.push(u);
     }
 
+    const resolvedMetadata =
+      options.encodeOptions?.metadata !== undefined ? options.encodeOptions.metadata : baseMetadata ?? undefined;
+
     const bytes =
       targetFormat === "hpk1"
         ? await encodePack(
             finalEntries as readonly PackEntryInput[],
             {
               ...options.encodeOptions,
+              metadata: resolvedMetadata,
               keyKind:
-                typeof options.encodeOptions?.keyKind === "number"
-                  ? options.encodeOptions.keyKind
+                options.encodeOptions?.keyKind !== undefined
+                  ? resolveKeyKindId(options.encodeOptions.keyKind as never)
                   : baseHeader.keyKind,
               payloadCompression,
-              wholePackMaxBytes: canZeroRecompress ? 0 : options.encodeOptions?.wholePackMaxBytes,
+              wholePackMaxBytes: forceIndexed ? 0 : options.encodeOptions?.wholePackMaxBytes,
             },
           )
         : await encodePackV2(finalEntries, {
             ...options.encodeOptions,
+            metadata: resolvedMetadata,
             keyMode: "uint64",
             keyKind: options.encodeOptions?.keyKind ?? baseHeader.keyKind,
             payloadCompression,
-            wholePackMaxBytes: canZeroRecompress ? 0 : options.encodeOptions?.wholePackMaxBytes,
+            wholePackMaxBytes: forceIndexed ? 0 : options.encodeOptions?.wholePackMaxBytes,
           });
 
     return {
@@ -232,8 +253,13 @@ export async function splicePack(options: SplicePackOptions): Promise<SplicePack
 
   const finalEntries: Array<PackV2BytesEntryInput & { readonly key: Uint8Array }> = [];
   for (const baseEntry of rawDump.bytesEntries ?? []) {
-    if (baseEntry.tombstone) continue;
     const hk = bytesKeyMapKey(baseEntry.key);
+    if (baseEntry.tombstone) {
+      if (preserveTombstones && !deleteHexSet.has(hk) && !upsertMap.has(hk)) {
+        finalEntries.push({ key: baseEntry.key, tombstone: true });
+      }
+      continue;
+    }
     if (deleteHexSet.has(hk)) {
       deletedEntries += 1;
       continue;
@@ -273,12 +299,16 @@ export async function splicePack(options: SplicePackOptions): Promise<SplicePack
 
   finalEntries.sort((a, b) => compareBytes(a.key, b.key));
 
+  const resolvedMetadata =
+    options.encodeOptions?.metadata !== undefined ? options.encodeOptions.metadata : baseMetadata ?? undefined;
+
   const bytes = await encodePackV2(finalEntries, {
     ...options.encodeOptions,
+    metadata: resolvedMetadata,
     keyMode: "bytes",
     keyKind: options.encodeOptions?.keyKind ?? baseHeader.keyKind,
     payloadCompression,
-    wholePackMaxBytes: canZeroRecompress ? 0 : options.encodeOptions?.wholePackMaxBytes,
+    wholePackMaxBytes: forceIndexed ? 0 : options.encodeOptions?.wholePackMaxBytes,
   });
 
   return {

@@ -145,7 +145,7 @@ export class KeyFilter {
     let sizeFactor = calculateSizeFactor(3, size);
     let capacity = Math.max(
       segmentLength * 3,
-      Math.floor((Math.round(size * sizeFactor) + segmentLength * 3 - 1) / segmentLength) *
+      Math.floor((Math.round(size * sizeFactor) + segmentLength - 1) / segmentLength) *
         segmentLength,
     );
 
@@ -156,7 +156,7 @@ export class KeyFilter {
         sizeFactor *= 1.15;
         capacity = Math.max(
           segmentLength * 3,
-          Math.floor((Math.round(size * sizeFactor) + segmentLength * 3 - 1) / segmentLength) *
+          Math.floor((Math.round(size * sizeFactor) + segmentLength - 1) / segmentLength) *
             segmentLength,
         );
       }
@@ -182,8 +182,8 @@ export class KeyFilter {
         const h1 = h0 + segmentLength;
         const h2 = h1 + segmentLength;
         const idx0 = h0;
-        const idx1 = h1 ^ Number((hash >> 18n) & segMaskBig);
-        const idx2 = h2 ^ Number(hash & segMaskBig);
+        const idx1 = (h1 ^ Number((hash >> 18n) & segMaskBig)) >>> 0;
+        const idx2 = (h2 ^ Number(hash & segMaskBig)) >>> 0;
 
         if (t2count[idx0]! >= 252 || t2count[idx1]! >= 252 || t2count[idx2]! >= 252) {
           overflow = true;
@@ -220,8 +220,8 @@ export class KeyFilter {
         stackSize += 1;
 
         const h0 = Number(mulHigh64(hash, segCountLenBig));
-        const h1 = (h0 + segmentLength) ^ Number((hash >> 18n) & segMaskBig);
-        const h2 = (h0 + 2 * segmentLength) ^ Number(hash & segMaskBig);
+        const h1 = ((h0 + segmentLength) ^ Number((hash >> 18n) & segMaskBig)) >>> 0;
+        const h2 = ((h0 + 2 * segmentLength) ^ Number(hash & segMaskBig)) >>> 0;
 
         if (found !== 0) {
           t2hash[h0] = t2hash[h0]! ^ hash;
@@ -252,8 +252,8 @@ export class KeyFilter {
         const hash = reverseOrder[i]!;
         const found = reverseH[i]!;
         const h0 = Number(mulHigh64(hash, segCountLenBig));
-        const h1 = (h0 + segmentLength) ^ Number((hash >> 18n) & segMaskBig);
-        const h2 = (h0 + 2 * segmentLength) ^ Number(hash & segMaskBig);
+        const h1 = ((h0 + segmentLength) ^ Number((hash >> 18n) & segMaskBig)) >>> 0;
+        const h2 = ((h0 + 2 * segmentLength) ^ Number(hash & segMaskBig)) >>> 0;
         const fp = fingerprint8(hash);
         if (found === 0) {
           fingerprints[h0] = fp ^ fingerprints[h1]! ^ fingerprints[h2]!;
@@ -308,8 +308,8 @@ export class KeyFilter {
     const { seed, segmentLength, segmentLengthMask, segmentCountLength, fingerprints } = this.data;
     const hash = mixKey64(k, seed);
     const h0 = Number(mulHigh64(hash, BigInt(segmentCountLength)));
-    const h1 = (h0 + segmentLength) ^ Number((hash >> 18n) & BigInt(segmentLengthMask));
-    const h2 = (h0 + 2 * segmentLength) ^ Number(hash & BigInt(segmentLengthMask));
+    const h1 = ((h0 + segmentLength) ^ Number((hash >> 18n) & BigInt(segmentLengthMask))) >>> 0;
+    const h2 = ((h0 + 2 * segmentLength) ^ Number(hash & BigInt(segmentLengthMask))) >>> 0;
     const fp = fingerprint8(hash);
     return ((fingerprints[h0]! ^ fingerprints[h1]! ^ fingerprints[h2]!) & 0xff) === fp;
   }
@@ -386,7 +386,8 @@ export class KeyFilter {
         (segmentLength & (segmentLength - 1)) !== 0 ||
         segmentCount === 0 ||
         segmentCountLength !== segmentCount * segmentLength ||
-        arrayLength !== (segmentCount + 2) * segmentLength
+        arrayLength !== (segmentCount + 2) * segmentLength ||
+        arrayLength > 0x7fffffff
       ) {
         throw new InvalidPackError(
           `Invalid BinaryFuse8 parameters (segLen=${segmentLength}, segCount=${segmentCount}, arrLen=${arrayLength})`,
@@ -397,8 +398,11 @@ export class KeyFilter {
           `BinaryFuse8 fingerprint length mismatch (expected ${arrayLength}, got ${r.remaining})`,
         );
       }
-      // Zero-copy view over the backing buffer!
-      const fingerprints = bytes.subarray(r.offset, r.offset + arrayLength);
+      // Copy when `bytes` is a subarray of a larger prefetch/fullArchive buffer so cached filters
+      // never pin a large backing ArrayBuffer in LRU caches.
+      const view = bytes.subarray(r.offset, r.offset + arrayLength);
+      const fingerprints =
+        bytes.byteOffset > 0 || bytes.byteLength < bytes.buffer.byteLength ? view.slice() : view;
       return new KeyFilter({
         kind: FILTER_KIND_BINARY_FUSE8,
         seed,

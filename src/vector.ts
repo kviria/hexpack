@@ -18,6 +18,9 @@ export function quantizeFloat32ToInt8(vec: Float32Array | readonly number[]): In
   let n2 = 0;
   for (let i = 0; i < dim; i += 1) {
     const v = vec[i]!;
+    if (!Number.isFinite(v)) {
+      throw new HexPackError("INVALID_ARGUMENT", `Vector component [${i}] is not finite: ${v}`);
+    }
     n2 += v * v;
   }
   const inv = n2 > 0 ? 127 / Math.sqrt(n2) : 0;
@@ -37,6 +40,9 @@ export function dotInt8(
   bOffset = 0,
   dim = a.length - aOffset,
 ): number {
+  if (aOffset < 0 || bOffset < 0 || dim < 0 || aOffset + dim > a.length || bOffset + dim > b.length) {
+    throw new HexPackError("INVALID_ARGUMENT", "dotInt8 slice bounds out of range");
+  }
   let sum = 0;
   let i = 0;
   const end8 = dim & ~7;
@@ -105,7 +111,16 @@ export function projectToBinary(
   if (hyperplanes.length !== bits * dim) {
     throw new HexPackError("INVALID_ARGUMENT", "Hyperplanes matrix size mismatch");
   }
+  let allZero = true;
+  for (let d = 0; d < dim; d += 1) {
+    const v = vec[d]!;
+    if (!Number.isFinite(v)) {
+      throw new HexPackError("INVALID_ARGUMENT", `Vector component [${d}] is not finite: ${v}`);
+    }
+    if (v !== 0) allZero = false;
+  }
   const out = new Uint8Array(bits >>> 3);
+  if (allZero) return out;
   for (let b = 0; b < bits; b += 1) {
     const base = b * dim;
     let dot = 0;
@@ -118,7 +133,7 @@ export function projectToBinary(
 function popcnt32(x: number): number {
   let v = x - ((x >>> 1) & 0x55555555);
   v = (v & 0x33333333) + ((v >>> 2) & 0x33333333);
-  return (((v + (v >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
+  return Math.imul((v + (v >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24;
 }
 
 const POPCNT8 = new Uint8Array(256);
@@ -132,6 +147,15 @@ export function hammingDistance(
   bOffset = 0,
   byteLen = a.byteLength - aOffset,
 ): number {
+  if (
+    aOffset < 0 ||
+    bOffset < 0 ||
+    byteLen < 0 ||
+    aOffset + byteLen > a.byteLength ||
+    bOffset + byteLen > b.byteLength
+  ) {
+    throw new HexPackError("INVALID_ARGUMENT", "hammingDistance slice bounds out of range");
+  }
   let dist = 0;
   let i = 0;
   const end4 = byteLen & ~3;
@@ -267,6 +291,15 @@ export function decodeIVFHeaderBlob(bytes: Uint8Array): IVFIndexHeader {
   const binaryBits = r.u16le();
   const seed = r.u32le();
   const totalItems = r.u32le();
+  if (dim === 0 || dim > 4096) {
+    throw new InvalidPackError(`Invalid IVF header dim: ${dim}`);
+  }
+  if (qFlag !== 0 && qFlag !== 1) {
+    throw new InvalidPackError(`Invalid IVF quantization flag: ${qFlag}`);
+  }
+  if (qFlag === 1 && (binaryBits === 0 || binaryBits % 8 !== 0)) {
+    throw new InvalidPackError(`Invalid IVF binaryBits: ${binaryBits}`);
+  }
   const expectedCentroids = clusters * dim;
   if (r.remaining !== expectedCentroids) {
     throw new InvalidPackError(
@@ -329,15 +362,20 @@ export async function encodeIVFPack(
   }
   const n = itemsInput.length;
   const quantization: VectorQuantization = options.quantization ?? "int8";
+  if (quantization !== "int8" && quantization !== "binary") {
+    throw new HexPackError("INVALID_ARGUMENT", `Invalid quantization: ${String(quantization)}`);
+  }
   const binaryBits = quantization === "binary" ? (options.binaryBits ?? 256) : 0;
+  if (quantization === "binary" && (!Number.isInteger(binaryBits) || binaryBits < 8 || binaryBits > 65528 || binaryBits % 8 !== 0)) {
+    throw new HexPackError("INVALID_ARGUMENT", `binaryBits must be a multiple of 8 in [8, 65528], got ${binaryBits}`);
+  }
+  if (options.clusters !== undefined && (!Number.isInteger(options.clusters) || options.clusters < 1 || options.clusters > 65535)) {
+    throw new HexPackError("INVALID_ARGUMENT", `clusters must be an integer in [1, 65535], got ${options.clusters}`);
+  }
   const seed = options.seed ?? 0x48504b32;
-  const K = Math.max(
-    1,
-    Math.min(
-      Math.max(1, n),
-      options.clusters ?? Math.min(256, Math.max(1, Math.round(Math.sqrt(Math.max(1, n))))),
-    ),
-  );
+  const requestedK =
+    options.clusters ?? Math.min(256, Math.max(1, Math.round(Math.sqrt(Math.max(1, n)))));
+  const K = n === 0 ? 0 : Math.max(1, Math.min(65535, n, requestedK));
   const iterations = Math.max(1, options.iterations ?? 6);
 
   // Normalize all input vectors to Int8Array(dim)
@@ -376,24 +414,23 @@ export async function encodeIVFPack(
         if (d < minDist[i]!) minDist[i] = d;
         distSum += minDist[i]!;
       }
-      let pick = 0;
+      let pick = -1;
+      let lastUnpicked = -1;
+      for (let i = 0; i < n; i += 1) {
+        if (!chosen[i]) lastUnpicked = i;
+      }
       if (distSum > 0) {
         let target = rng() * distSum;
         for (let i = 0; i < n; i += 1) {
+          if (chosen[i]) continue;
           target -= minDist[i]!;
           if (target <= 0) {
             pick = i;
             break;
           }
         }
-      } else {
-        for (let i = 0; i < n; i += 1) {
-          if (!chosen[i]) {
-            pick = i;
-            break;
-          }
-        }
       }
+      if (pick < 0) pick = lastUnpicked >= 0 ? lastUnpicked : 0;
       chosen[pick] = 1;
       centroids.set(int8Vecs.subarray(pick * dim, (pick + 1) * dim), c * dim);
     }
@@ -432,6 +469,21 @@ export async function encodeIVFPack(
         }
       }
     }
+
+    // Final assignment refresh against converged centroids
+    for (let i = 0; i < n; i += 1) {
+      const vOff = i * dim;
+      let bestK = 0;
+      let bestDot = -Infinity;
+      for (let k = 0; k < K; k += 1) {
+        const d = dotInt8(int8Vecs, centroids, vOff, k * dim, dim);
+        if (d > bestDot) {
+          bestDot = d;
+          bestK = k;
+        }
+      }
+      assign[i] = bestK;
+    }
   }
 
   const hyperplanes =
@@ -457,24 +509,35 @@ export async function encodeIVFPack(
     });
   }
 
+  // Compact out empty buckets so dead centroids never waste nprobe budget
+  const nonEmptyIds: number[] = [];
+  for (let k = 0; k < K; k += 1) {
+    if (buckets[k]!.length > 0) nonEmptyIds.push(k);
+  }
+  const activeK = nonEmptyIds.length;
+  const compactCentroids = new Int8Array(activeK * dim);
+  for (let pos = 0; pos < activeK; pos += 1) {
+    const oldK = nonEmptyIds[pos]!;
+    compactCentroids.set(centroids.subarray(oldK * dim, (oldK + 1) * dim), pos * dim);
+  }
+
   const ivfHeader: IVFIndexHeader = {
     dim,
-    clusters: K,
+    clusters: activeK,
     quantization,
     binaryBits,
     seed,
     totalItems: n,
-    centroids,
+    centroids: compactCentroids,
   };
 
   const entries: Array<{ key: bigint; value: Uint8Array }> = [
     { key: IVF_HEADER_KEY, value: encodeIVFHeaderBlob(ivfHeader) },
   ];
-  for (let k = 0; k < K; k += 1) {
-    if (buckets[k]!.length === 0) continue;
+  for (let pos = 0; pos < activeK; pos += 1) {
     entries.push({
-      key: BigInt(k + 1),
-      value: encodeIVFClusterBlob(buckets[k]!, vecByteLen),
+      key: BigInt(pos + 1),
+      value: encodeIVFClusterBlob(buckets[nonEmptyIds[pos]!]!, vecByteLen),
     });
   }
 
@@ -489,7 +552,10 @@ export async function encodeIVFPack(
   return { bytes, ivfHeader };
 }
 
-const ivfHeaderCache = new WeakMap<HexPackV2Reader, { header: IVFIndexHeader; hyperplanes: Int8Array | null }>();
+const ivfHeaderCache = new WeakMap<
+  HexPackV2Reader,
+  { readonly versionTag: string; readonly header: IVFIndexHeader; readonly hyperplanes: Int8Array | null }
+>();
 
 /**
  * Execute a serverless top-`k` IVF vector + optional bitflag-filtered search over an `HPK2`
@@ -502,13 +568,22 @@ export async function searchIVF(
 ): Promise<IVFSearchResult> {
   const startMs = typeof performance !== "undefined" ? performance.now() : Date.now();
   const k = options?.k ?? 10;
-  const nprobe = Math.max(1, options?.nprobe ?? 3);
+  if (!Number.isInteger(k) || k < 0) {
+    throw new HexPackError("INVALID_ARGUMENT", `k must be a non-negative integer, got ${k}`);
+  }
+  const nprobe = options?.nprobe ?? 3;
+  if (!Number.isInteger(nprobe) || nprobe < 1) {
+    throw new HexPackError("INVALID_ARGUMENT", `nprobe must be a positive integer, got ${nprobe}`);
+  }
   const minScore = options?.minScore ?? Number.NEGATIVE_INFINITY;
   const filterMask = options?.filterMask;
   const filterMatch = options?.filterMatch ?? filterMask ?? 0n;
   const filterFn = options?.filter;
 
+  const packHeader = await reader.getHeader(options?.signal);
+  const versionTag = `${packHeader.totalArchiveBytes}:${packHeader.rootDirCrc32}`;
   let cached = ivfHeaderCache.get(reader);
+  if (cached && cached.versionTag !== versionTag) cached = undefined;
   let headerHttp = 0;
   let headerBytes = 0;
   let headerCacheHits: number;
@@ -526,7 +601,7 @@ export async function searchIVF(
       header.quantization === "binary"
         ? createBinaryHyperplanes(header.binaryBits, header.dim, header.seed)
         : null;
-    cached = { header, hyperplanes };
+    cached = { versionTag, header, hyperplanes };
     ivfHeaderCache.set(reader, cached);
   } else {
     headerCacheHits = 1;
@@ -543,8 +618,24 @@ export async function searchIVF(
   const qBin =
     header.quantization === "binary" ? projectToBinary(qInt8, hyperplanes!, header.binaryBits) : null;
 
-  // Score all K centroids in RAM (< 0.1 ms)
   const K = header.clusters;
+  if (k === 0 || K === 0) {
+    return {
+      hits: [],
+      clustersProbed: 0,
+      candidatesScanned: 0,
+      stats: {
+        mode: packHeader.mode,
+        httpRequests: headerHttp,
+        bytesFetched: headerBytes,
+        usefulBytes: 0,
+        readAmplification: 0,
+        cacheHits: headerCacheHits,
+        spansRequested: 0,
+        durationMs: Math.max(0, (typeof performance !== "undefined" ? performance.now() : Date.now()) - startMs),
+      },
+    };
+  }
   const probeCount = Math.min(nprobe, K);
   const topClusters = new Int32Array(probeCount).fill(-1);
   const topClusterScores = new Float64Array(probeCount).fill(-Infinity);
@@ -582,6 +673,12 @@ export async function searchIVF(
     if (vecByteLen !== expectedVecLen) {
       throw new InvalidPackError(`IVF cluster vecByteLen (${vecByteLen}) != expected (${expectedVecLen})`);
     }
+    // Guard against forged huge `count` OOM before allocating arrays (16 B ids+attrs + vecByteLen + 1 B varint min)
+    if (count * (17 + vecByteLen) > r.remaining) {
+      throw new InvalidPackError(
+        `IVF cluster item count (${count}) exceeds remaining buffer (${r.remaining} bytes)`,
+      );
+    }
 
     const ids = new Array<bigint>(count);
     for (let i = 0; i < count; i += 1) ids[i] = r.u64leBigInt();
@@ -595,7 +692,20 @@ export async function searchIVF(
         : null;
 
     const pLens = new Uint32Array(count);
-    for (let i = 0; i < count; i += 1) pLens[i] = r.varint();
+    let totalPayloadLen = 0;
+    for (let i = 0; i < count; i += 1) {
+      const len = r.varint();
+      if (len > r.remaining || len > 0xffffffff) {
+        throw new InvalidPackError(`IVF cluster payload length (${len}) exceeds buffer bounds`);
+      }
+      pLens[i] = len;
+      totalPayloadLen += len;
+    }
+    if (totalPayloadLen !== r.remaining) {
+      throw new InvalidPackError(
+        `IVF cluster payload size mismatch (expected ${totalPayloadLen}, remaining ${r.remaining})`,
+      );
+    }
     const pStart = r.offset;
     const pOffsets = new Uint32Array(count);
     let curOff = pStart;
