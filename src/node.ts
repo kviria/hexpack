@@ -13,6 +13,13 @@ import { HexPackError } from "./errors.js";
 import { resolveKeyKindId } from "./header.js";
 import { latLngToHilbert } from "./hilbert.js";
 import { parseKey } from "./keys.js";
+import { splicePack, type SplicePackOptions, type SplicePackResult } from "./splice.js";
+import {
+  encodePackV2Sections,
+  type EncodeV2Options,
+  type HexPackV2Header,
+  type PackV2EntryInput,
+} from "./v2.js";
 import {
   DEFAULT_HILBERT_ORDER,
   DEFAULT_LEAF_TARGET_ENTRIES,
@@ -667,4 +674,100 @@ export async function writePackFile(
       await handle.close();
     }
   });
+}
+
+async function streamV2SectionsToHandle(
+  handle: FileHandle,
+  sections: Awaited<ReturnType<typeof encodePackV2Sections>>,
+): Promise<HexPackV2Header> {
+  const stage = new Uint8Array(WRITE_STAGE_BYTES);
+  let stageLen = 0;
+  let fileOffset = 0;
+
+  const flush = async (): Promise<void> => {
+    if (stageLen === 0) return;
+    fileOffset = await writeAll(handle, stage, stageLen, fileOffset);
+    stageLen = 0;
+  };
+
+  const push = async (buf: Uint8Array): Promise<void> => {
+    const len = buf.byteLength;
+    if (len === 0) return;
+    if (len >= stage.byteLength) {
+      await flush();
+      fileOffset = await writeAll(handle, buf, len, fileOffset);
+      return;
+    }
+    if (stageLen + len > stage.byteLength) {
+      await flush();
+    }
+    stage.set(buf, stageLen);
+    stageLen += len;
+  };
+
+  await push(sections.headerBytes);
+  await push(sections.metadataBytes);
+  await push(sections.filterBytes);
+  await push(sections.rootDirBytes);
+  await push(sections.leafDirsBytes);
+  for (const blob of sections.dataBlobs) {
+    await push(blob);
+  }
+  await flush();
+  return sections.header;
+}
+
+/**
+ * Encode and stream an `HPK2` v2 archive directly into an already-open writable `FileHandle`
+ * without allocating a single monolithic full-archive buffer.
+ */
+export async function writePackV2Handle(
+  handle: FileHandle,
+  entries: Iterable<PackV2EntryInput> | AsyncIterable<PackV2EntryInput>,
+  options?: EncodeV2Options,
+): Promise<HexPackV2Header> {
+  const sections = await encodePackV2Sections(entries, options);
+  return streamV2SectionsToHandle(handle, sections);
+}
+
+/**
+ * Encode and stream an `HPK2` v2 archive directly to a local file path.
+ * Validates inputs and builds all sections before opening the target file so errors never
+ * truncate an existing archive.
+ */
+export async function writePackV2File(
+  filePath: string | URL,
+  entries: Iterable<PackV2EntryInput> | AsyncIterable<PackV2EntryInput>,
+  options?: EncodeV2Options,
+): Promise<HexPackV2Header> {
+  const sections = await encodePackV2Sections(entries, options);
+  const handle = await open(filePath, "w");
+  try {
+    return await streamV2SectionsToHandle(handle, sections);
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Zero-recompress splice of a local base `.hpk` file (`HPK1` or `HPK2`) directly to `outPath`.
+ */
+export async function splicePackFile(
+  baseFilePath: string | URL,
+  outFilePath: string | URL,
+  options?: Omit<SplicePackOptions, "base">,
+): Promise<Omit<SplicePackResult, "bytes">> {
+  const src = fileSource(baseFilePath);
+  try {
+    const res = await splicePack({ ...options, base: src });
+    const handle = await open(outFilePath, "w");
+    try {
+      await writeAll(handle, res.bytes, res.bytes.byteLength, 0);
+    } finally {
+      await handle.close();
+    }
+    return { header: res.header, stats: res.stats };
+  } finally {
+    await src.close();
+  }
 }

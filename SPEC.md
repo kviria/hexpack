@@ -192,3 +192,76 @@ When `CLUSTERED` is set, writers place unique payload blobs in ascending 2D Hilb
 2. **Consistency (`ETag`):** Readers SHOULD record the `ETag` from the initial request and verify that every subsequent range response carries a matching `ETag` (and optionally send `If-Match` when CORS permits), failing with a stale-archive error on mismatch or `412 Precondition Failed`.
 3. **Range Coalescing:** When reading multiple keys in Mode 1, readers SHOULD deduplicate identical `(offset, length)` slices, sort by physical `offset`, and coalesce nearby gaps into bounded multi-span HTTP Range requests.
 4. **Safety Limits:** Readers MUST enforce a bounded maximum decompressed byte budget per stream to defend against decompression bombs.
+
+---
+
+# HPK2 Binary Archive Specification (v2)
+
+Status: **Draft v2.0** (100% backward compatible with `HPK1` readers via magic auto-detection)
+
+`HPK2` extends `HPK1` into a general-purpose serverless object-store storage engine adding five native capabilities while preserving prefix-first Range reads and zero-dependency simplicity:
+
+1. **Embedded Binary Fuse8 Membership Filter (`~9.04 bits/key`, `0%` false negatives):** Stored uncompressed right after Metadata for `O(1)` zero-copy decode and `0`-GET negative rejection on delta layers and sparse misses.
+2. **Native Prefix-Compressed Byte / UTF-8 String Keys (`keyMode = 1`):** SSTable-style restart-interval prefix-compressed directories with `getBytes()`, `getManyBytes()`, and ordered `scanPrefix()`.
+3. **Native Deletion Tombstones (`HAS_TOMBSTONES`):** Packed 1-bit-per-entry tombstone bitsets cleanly distinguishing empty 0-byte payloads from deleted keys in delta overlays.
+4. **Stateless Base + Delta Overlay & Zero-Recompress `splicePack()`:** Layered reads (`[deltaN, ..., delta1, base]`) work seamlessly across mixed `HPK2` deltas over `HPK1` or `HPK2` bases; `splicePack()` copies untouched compressed blobs verbatim.
+5. **Serverless Co-Located IVF Vector & Bitflag Primitive (`IVF1`):** Quantized `int8` and SimHash binary vectors grouped by spherical k-means centroids inside `HPK2` for `1–3` Range GET serverless filtered vector search.
+
+## 10. Fixed 128-Byte `HPK2` Header
+
+Layout order: `Header (128 B)` -> `Metadata (opt.)` -> `Filter (opt., raw)` -> `Root Directory / Whole Body` -> `Leaf Dirs (opt.)` -> `Data Section (opt.)`.
+
+| Offset | Size | Type | Field | Description |
+|---:|---:|---|---|---|
+| `0` | `4` | `bytes` | `magic` | ASCII `"HPK2"` (`0x48 0x50 0x4B 0x32`) |
+| `4` | `1` | `uint8` | `version` | MUST be `2` |
+| `5` | `1` | `uint8` | `mode` | `0 = WHOLE`, `1 = INDEXED` |
+| `6` | `1` | `uint8` | `flags` | `0x01 CLUSTERED`, `0x02 DEDUPLICATED`, `0x04 HAS_LEAF_DIRS`, `0x08 HAS_FILTER`, `0x10 HAS_TOMBSTONES` |
+| `7` | `1` | `uint8` | `internalCompression` | Codec for Metadata, Directories, Mode-0 Whole Body |
+| `8` | `1` | `uint8` | `payloadCompression` | Codec for Mode-1 payloads (`0` in Mode 0) |
+| `9` | `1` | `uint8` | `keyMode` | `0 = uint64`, `1 = bytes` |
+| `10` | `1` | `uint8` | `keyKind` | Advisory hint (`0..3` as HPK1, `4=utf8`, `5=bytes`, `6=ivf_cluster`) |
+| `11` | `1` | `uint8` | `reserved0` | MUST be `0` |
+| `12` | `4` | `uint32` | `entryCount` | Total logical entries (including tombstones) |
+| `16` | `4` | `uint32` | `uniquePayloadCount` | Distinct live payload blobs (`<= entryCount - tombstoneCount`) |
+| `20` | `4` | `uint32` | `tombstoneCount` | Number of deleted-key tombstones |
+| `24` | `8` | `uint64` | `metadataOffset` | Metadata byte offset (`0` if absent) |
+| `32` | `4` | `uint32` | `metadataLength` | Metadata on-disk byte length |
+| `36` | `8` | `uint64` | `filterOffset` | Uncompressed Filter section offset (`0` if absent) |
+| `44` | `4` | `uint32` | `filterLength` | Uncompressed Filter section length |
+| `48` | `8` | `uint64` | `rootDirOffset` | Mode 1 Root Directory / Mode 0 Whole Body offset |
+| `56` | `4` | `uint32` | `rootDirLength` | Mode 1 Root Directory / Mode 0 Whole Body length |
+| `60` | `8` | `uint64` | `leafDirsOffset` | Leaf Directories offset (`0` if absent) |
+| `68` | `8` | `uint64` | `leafDirsLength` | Leaf Directories length |
+| `76` | `8` | `uint64` | `dataOffset` | Data Section offset (`0` if absent) |
+| `84` | `8` | `uint64` | `dataLength` | Data Section length |
+| `92` | `8` | `uint64` | `totalArchiveBytes` | Exact total archive byte size (`>= 128`) |
+| `100` | `4` | `uint32` | `rootDirCrc32` | IEEE CRC32 of raw Root Directory / Whole Body |
+| `104` | `4` | `uint32` | `metadataCrc32` | IEEE CRC32 of raw Metadata (`0` if absent) |
+| `108` | `4` | `uint32` | `filterCrc32` | IEEE CRC32 of raw Filter bytes (`0` if absent) |
+| `112` | `12` | `bytes` | `reserved1` | MUST be all `0` |
+| `124` | `4` | `uint32` | `headerCrc32` | IEEE CRC32 of bytes `[0, 124)` |
+
+## 11. Embedded Filter Section (`HAS_FILTER`)
+
+Stored raw (uncompressed) and verified against `header.filterCrc32`:
+- `filterKind = 1` (`exact_u64`, used for `< 32` keys): `[u8 1][u32 count][u64le hashes[count]]` (strictly ascending).
+- `filterKind = 2` (`binary_fuse8`, Graf & Lemire 3-wise XOR filter): `[u8 2][u64le seed][u32le segmentLength][u32le segmentCount][u32le segmentCountLength][u32le arrayLength][u8 fingerprints[arrayLength]]`.
+  - Byte keys are mapped to `uint64` via deterministic 64-bit FNV-1a + Murmur64 finalizer (`hashBytes64`).
+  - `uint64` keys are mixed with `seed` via `murmur64((key + seed) & 0xFFFFFFFFFFFFFFFF)`.
+
+## 12. Prefix-Compressed Byte Key Directory (`keyMode = 1`)
+
+Compressed with `internalCompression`. After decompression:
+1. `count` (`varint`)
+2. `restartInterval` (`varint >= 1`, default `16`)
+3. `blockFlags` (`u8`: bit `0` = leaf pointers present, bit `1` = tombstones present)
+4. Optional `leafBits[ceil(count / 8)]` and `tombBits[ceil(count / 8)]`
+5. `count` prefix-compressed keys: `[sharedPrefixLen: varint][suffixLen: varint][suffixBytes]`, with `sharedPrefixLen = 0` at every `i % restartInterval == 0`. Keys MUST be strictly ascending in unsigned byte lexicographical order.
+6. `lengths[count]` (`varint`; `0` for tombstones)
+7. `offsets[count]` (`u64 varint`; `0` for tombstones or contiguous data entries, else `offset + 1`).
+
+## 13. `IVF1` Co-Located Vector Index Convention
+
+- Key `0n`: `[u32le "IVF1"][u16le dim][u16le clusters][u8 quantization (0=int8, 1=binary)][u16le binaryBits][u32le seed][u32le totalItems][Int8Array centroids[clusters * dim]]`.
+- Keys `1n .. clusters`: `[u32le count][u16le vecByteLen][u64le ids[count]][u64le attrFlags[count]][u8 vectors[count * vecByteLen]][varint payloadLen[count]][payloadBytes...]`.

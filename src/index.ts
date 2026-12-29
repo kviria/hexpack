@@ -1,5 +1,22 @@
 export { ByteLruCache, HexPackCache, SharedPromiseCache } from "./cache.js";
 export {
+  bytesHasPrefix,
+  compareBytes,
+  decodeBytesDirectory,
+  decodeBytesWholeBody,
+  encodeBytesDirectory,
+  encodeBytesWholeBody,
+  findBytesDirectoryRange,
+  lookupBytesDirectory,
+  normalizeBytesKey,
+  prefixUpperBound,
+  type BytesDirectoryDecodeOptions,
+  type BytesDirectoryEncodeOptions,
+  type BytesDirectoryEntry,
+  type BytesKeyInput,
+  type BytesWholeEntry,
+} from "./bytes-directory.js";
+export {
   compressBytes,
   compressionIdToName,
   compressionNameToId,
@@ -26,6 +43,18 @@ export {
   UnsupportedCompressionError,
   type HexPackErrorCode,
 } from "./errors.js";
+export {
+  FILTER_KIND_BINARY_FUSE8,
+  FILTER_KIND_EXACT_U64,
+  hashBytes64,
+  KeyFilter,
+  mixKey64,
+  murmur64,
+  type BinaryFuse8FilterData,
+  type ExactU64FilterData,
+  type FilterKind,
+  type KeyFilterData,
+} from "./filter.js";
 export { decodeHeader, encodeHeader, keyKindIdToName, resolveKeyKindId } from "./header.js";
 export {
   hilbertToXY,
@@ -36,9 +65,88 @@ export {
   xyToMorton,
 } from "./hilbert.js";
 export { formatKeyHex, MAX_UINT64, parseKey } from "./keys.js";
+export {
+  LayeredHexPackReader,
+  openLayeredPack,
+  type LayeredGetBytesResult,
+  type LayeredGetManyBytesResult,
+  type LayeredGetManyResult,
+  type LayeredGetRangeResult,
+  type LayeredGetResult,
+  type LayeredPackLayerInput,
+  type LayeredReadStats,
+  type LayeredScanPrefixResult,
+} from "./layered.js";
 export { planRanges } from "./planner.js";
 export { HexPackReader } from "./reader.js";
 export { blobSource, bufferSource, fetchSource, parseContentRange, r2Source } from "./sources.js";
+export {
+  splicePack,
+  type SplicePackOptions,
+  type SplicePackResult,
+  type SplicePackStats,
+} from "./splice.js";
+export {
+  ARCHIVE_V2_MAGIC,
+  ARCHIVE_V2_VERSION,
+  decodeAnyHeader,
+  decodeHeaderV2,
+  decodeU64V2Directory,
+  encodeHeaderV2,
+  encodePackV2,
+  encodePackV2Sections,
+  encodeU64V2Directory,
+  FLAG_HAS_FILTER,
+  FLAG_HAS_TOMBSTONES,
+  HEADER_V2_BYTES,
+  HexPackV2Reader,
+  KEY_MODE_BYTES,
+  KEY_MODE_UINT64,
+  keyKindV2IdToName,
+  KNOWN_V2_FLAGS_MASK,
+  liftV1Header,
+  resolveKeyKindV2Id,
+  type BytesKeyValueEntry,
+  type BytesKeyValueOrTombstoneEntry,
+  type EncodedPackV2Sections,
+  type EncodeV2Options,
+  type GetBytesResult,
+  type GetManyBytesResult,
+  type GetManyV2Result,
+  type GetRangeBytesOptions,
+  type GetV2Result,
+  type HeaderV2WriteFields,
+  type HexPackV2Header,
+  type KeyKindV2Name,
+  type KeyModeId,
+  type KeyModeName,
+  type PackV2BytesEntryInput,
+  type PackV2EntryInput,
+  type PackV2U64EntryInput,
+  type ScanPrefixOptions,
+  type ScanPrefixResult,
+  type U64V2DirectoryEntry,
+  type VerifyV2Report,
+} from "./v2.js";
+export {
+  cosineInt8,
+  createBinaryHyperplanes,
+  decodeIVFHeaderBlob,
+  dotInt8,
+  encodeIVFPack,
+  hammingDistance,
+  hammingSimilarity,
+  projectToBinary,
+  quantizeFloat32ToInt8,
+  searchIVF,
+  type EncodeIVFPackOptions,
+  type IVFIndexHeader,
+  type IVFItemInput,
+  type IVFSearchHit,
+  type IVFSearchOptions,
+  type IVFSearchResult,
+  type VectorQuantization,
+} from "./vector.js";
 export {
   ARCHIVE_MAGIC,
   ARCHIVE_VERSION,

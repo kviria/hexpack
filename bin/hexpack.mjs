@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { resolve } from "node:path";
-import { formatKeyHex, HexPackReader } from "../dist/esm/index.js";
+import { formatKeyHex, HexPackReader, HexPackV2Reader } from "../dist/esm/index.js";
 import { fileSource } from "../dist/esm/node.js";
 
 const DIFF_SAMPLE_LIMIT = 10;
@@ -42,23 +42,30 @@ async function openFileReader(filePath) {
   return { source, reader };
 }
 
+async function openFileReaderV2(filePath) {
+  const source = fileSource(resolve(filePath));
+  const reader = new HexPackV2Reader(source);
+  return { source, reader };
+}
+
 async function cmdInspect(filePath, asJson) {
-  const { source, reader } = await openFileReader(filePath);
+  const { source, reader } = await openFileReaderV2(filePath);
   try {
     const header = await reader.getHeader();
     let metadata = null;
     let rawMetaBytes = null;
     if (header.metadataLength > 0) {
-      rawMetaBytes = await reader.getRawMetadata();
+      rawMetaBytes = await reader.getMetadataBytes();
       try {
         metadata = rawMetaBytes ? JSON.parse(new TextDecoder().decode(rawMetaBytes)) : null;
       } catch {
         metadata = { binaryBytes: rawMetaBytes?.byteLength ?? 0 };
       }
     }
+    const liveEntries = header.entryCount - header.tombstoneCount;
     const dedupPct =
-      header.entryCount > 0
-        ? ((1 - header.uniquePayloadCount / header.entryCount) * 100).toFixed(1)
+      liveEntries > 0
+        ? ((1 - header.uniquePayloadCount / liveEntries) * 100).toFixed(1)
         : "0.0";
 
     if (asJson) {
@@ -71,21 +78,32 @@ async function cmdInspect(filePath, asJson) {
     if (header.clustered) flagsList.push("CLUSTERED");
     if (header.deduplicated) flagsList.push("DEDUPLICATED");
     if (header.hasLeafDirs) flagsList.push("HAS_LEAF_DIRS");
+    if (header.hasFilter) flagsList.push("HAS_FILTER");
+    if (header.hasTombstones) flagsList.push("HAS_TOMBSTONES");
 
     console.log(`Archive:      ${filePath}`);
     console.log(`Format:       ${header.magic} v${header.version}`);
     console.log(`Mode:         ${modeLabel}`);
     console.log(`Flags:        ${flagsList.length > 0 ? flagsList.join(" | ") : "none"}`);
-    console.log(`Key kind:     ${header.keyKindName} (${header.keyKind})`);
-    console.log(`Entries:      ${header.entryCount.toLocaleString()} logical / ${header.uniquePayloadCount.toLocaleString()} unique (${dedupPct}% dedup)`);
+    console.log(`Key mode:     ${header.keyMode} / kind=${header.keyKindName} (${header.keyKind})`);
+    console.log(
+      `Entries:      ${header.entryCount.toLocaleString()} logical / ${header.uniquePayloadCount.toLocaleString()} unique (${dedupPct}% dedup${header.tombstoneCount > 0 ? `, ${header.tombstoneCount.toLocaleString()} tombstones` : ""})`,
+    );
     console.log(`Compression:  internal=${header.internalCompression}, payload=${header.payloadCompression}`);
     console.log(`Total size:   ${formatBytes(header.totalArchiveBytes)} (${header.totalArchiveBytes} B)`);
     console.log(`Dir prefetch: >= ${formatBytes(header.directoryEndOffset)} (${header.directoryEndOffset} B for 1-GET dir)`);
     console.log(`Sections:`);
-    console.log(`  header      0 .. 96 (96 B, crc32=0x${header.headerCrc32.toString(16).padStart(8, "0")})`);
+    console.log(
+      `  header      0 .. ${header.headerBytes} (${header.headerBytes} B, crc32=0x${header.headerCrc32.toString(16).padStart(8, "0")})`,
+    );
     if (header.metadataLength > 0) {
       console.log(
         `  metadata    ${header.metadataOffset} .. ${header.metadataOffset + header.metadataLength} (${formatBytes(header.metadataLength)}, crc32=0x${header.metadataCrc32.toString(16).padStart(8, "0")})`,
+      );
+    }
+    if (header.filterLength > 0) {
+      console.log(
+        `  filter      ${header.filterOffset} .. ${header.filterOffset + header.filterLength} (${formatBytes(header.filterLength)}, crc32=0x${header.filterCrc32.toString(16).padStart(8, "0")})`,
       );
     }
     console.log(
@@ -110,7 +128,7 @@ async function cmdInspect(filePath, asJson) {
 }
 
 async function cmdVerify(filePath, deep, asJson) {
-  const { source, reader } = await openFileReader(filePath);
+  const { source, reader } = await openFileReaderV2(filePath);
   try {
     const report = await reader.verify({ deep });
     if (asJson) {

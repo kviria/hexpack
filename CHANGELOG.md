@@ -2,6 +2,16 @@
 
 All notable changes to `@kviria/hexpack` are documented in this file.
 
+## 0.7.0 (`HPK2`)
+
+- **`HPK2` Binary Format (128-byte header, 100% `HPK1` backward compatible):** Unified `HexPackV2Reader` auto-detects `HPK1` (96 B) and `HPK2` (128 B) archives while keeping the existing `HPK1` `HexPackReader` and `encodePack` APIs untouched.
+- **Embedded Binary Fuse8 Membership Filter (`KeyFilter`, `~9.04 bits/key`, `0%` false negatives):** Uncompressed zero-copy filter section verified by `header.filterCrc32` for `0`-GET negative rejection on delta layers and sparse misses.
+- **Prefix-Compressed Byte / UTF-8 String Keys (`keyMode: "bytes"`):** SSTable-style restart-interval prefix-compressed directories (`encodePackV2`, `getBytes`, `getManyBytes`, `hasBytes`, and ordered `scanPrefix`) with 2-level Leaf Directories.
+- **Stateless Base + Delta Overlay (`openLayeredPack`) & Tombstones (`HAS_TOMBSTONES`):** Layer `HPK2` deltas with deletion tombstones and Binary Fuse8 fast-skip directly over existing `HPK1` or `HPK2` base archives, including k-way merged `getRange()` and `scanPrefix()`.
+- **Zero-Recompress `splicePack()` & Streaming Node Writers (`writePackV2File`, `splicePackFile`):** Incrementally update `HPK1` or `HPK2` archives with `upserts` and `deletes`, copying untouched Mode-1 compressed payload blobs verbatim with zero decompression or recompression.
+- **Serverless Quantized Vector & IVF Primitive (`encodeIVFPack`, `searchIVF`, `dotInt8`, `hammingDistance`):** Deterministic spherical k-means `int8` and SimHash binary IVF index with co-located `uint64` attribute bitflag pre-filtering in `1–3` coalesced Range GETs.
+- **CLI `HPK2` Support:** `hexpack inspect` and `hexpack verify` now auto-detect and display `HPK2` key mode, filter, and tombstone sections.
+
 ## 0.6.1
 
 - **Bounded touching-span coalescing (`planRanges`):** Enforced `maxSpanBytes` during Pass 1 touching-span collapse (`cur.offset === prev.end`) so contiguous multi-gigabyte payload scans (including `reader.verify({ deep: true })`) never coalesce beyond `maxSpanBytes` (`<= 8 MiB`).
