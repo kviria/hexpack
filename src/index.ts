@@ -79,6 +79,7 @@ export {
 } from "./layered.js";
 export { planRanges } from "./planner.js";
 export { HexPackReader } from "./reader.js";
+export { decodeSolidBlock, encodeSolidBlock } from "./solid-block.js";
 export { blobSource, bufferSource, fetchSource, parseContentRange, r2Source } from "./sources.js";
 export {
   splicePack,
@@ -96,8 +97,10 @@ export {
   encodePackV2,
   encodePackV2Sections,
   encodeU64V2Directory,
+  FLAG_HAS_DICT,
   FLAG_HAS_FILTER,
   FLAG_HAS_TOMBSTONES,
+  FLAG_SOLID_BLOCKS,
   HEADER_V2_BYTES,
   HexPackV2Reader,
   KEY_MODE_BYTES,

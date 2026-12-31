@@ -31,6 +31,7 @@ import { decodeHeader, resolveKeyKindId } from "./header.js";
 import { latLngToHilbert } from "./hilbert.js";
 import { MAX_UINT64, parseKey } from "./keys.js";
 import { planRanges } from "./planner.js";
+import { decodeSolidBlock, encodeSolidBlock } from "./solid-block.js";
 import { bufferSource, fetchSource, r2Source } from "./sources.js";
 import {
   DEFAULT_CACHE_MAX_BYTES,
@@ -84,8 +85,16 @@ export type KeyModeName = "uint64" | "bytes";
 
 export const FLAG_HAS_FILTER = 0x08;
 export const FLAG_HAS_TOMBSTONES = 0x10;
+export const FLAG_SOLID_BLOCKS = 0x20;
+export const FLAG_HAS_DICT = 0x40;
 export const KNOWN_V2_FLAGS_MASK =
-  FLAG_CLUSTERED | FLAG_DEDUPLICATED | FLAG_HAS_LEAF_DIRS | FLAG_HAS_FILTER | FLAG_HAS_TOMBSTONES;
+  FLAG_CLUSTERED |
+  FLAG_DEDUPLICATED |
+  FLAG_HAS_LEAF_DIRS |
+  FLAG_HAS_FILTER |
+  FLAG_HAS_TOMBSTONES |
+  FLAG_SOLID_BLOCKS |
+  FLAG_HAS_DICT;
 
 export type KeyKindV2Name = KeyKindName | "utf8" | "bytes" | "ivf_cluster";
 
@@ -147,6 +156,8 @@ export interface HexPackV2Header {
   readonly hasLeafDirs: boolean;
   readonly hasFilter: boolean;
   readonly hasTombstones: boolean;
+  readonly hasSolidBlocks: boolean;
+  readonly hasDict: boolean;
   readonly internalCompression: CompressionName;
   readonly internalCompressionId: CompressionId;
   readonly payloadCompression: CompressionName;
@@ -162,6 +173,8 @@ export interface HexPackV2Header {
   readonly metadataLength: number;
   readonly filterOffset: number;
   readonly filterLength: number;
+  readonly dictOffset: number;
+  readonly dictLength: number;
   readonly rootDirOffset: number;
   readonly rootDirLength: number;
   readonly leafDirsOffset: number;
@@ -173,6 +186,7 @@ export interface HexPackV2Header {
   readonly rootDirCrc32: number;
   readonly metadataCrc32: number;
   readonly filterCrc32: number;
+  readonly dictCrc32: number;
   readonly headerCrc32: number;
 }
 
@@ -190,6 +204,8 @@ export interface HeaderV2WriteFields {
   readonly metadataLength: number;
   readonly filterOffset: number;
   readonly filterLength: number;
+  readonly dictOffset?: number | undefined;
+  readonly dictLength?: number | undefined;
   readonly rootDirOffset: number;
   readonly rootDirLength: number;
   readonly leafDirsOffset: number;
@@ -200,6 +216,7 @@ export interface HeaderV2WriteFields {
   readonly rootDirCrc32: number;
   readonly metadataCrc32: number;
   readonly filterCrc32: number;
+  readonly dictCrc32?: number | undefined;
 }
 
 /** Encode a fixed 128-byte `HPK2` archive header with IEEE CRC32 over bytes `[0, 124)`. */
@@ -234,10 +251,16 @@ export function encodeHeaderV2(fields: HeaderV2WriteFields): Uint8Array {
   w.u32le(fields.rootDirCrc32);
   w.u32le(fields.metadataCrc32);
   w.u32le(fields.filterCrc32);
-  // 12 reserved bytes (offsets 112..123)
-  w.u32le(0);
-  w.u32le(0);
-  w.u32le(0);
+  // Offsets 112..123: optional Dictionary section descriptor (all zero when FLAG_HAS_DICT is unset)
+  const dictOffset = fields.dictOffset ?? 0;
+  const dictLength = fields.dictLength ?? 0;
+  const dictCrc32 = fields.dictCrc32 ?? 0;
+  if (dictOffset < 0 || dictOffset > 0xffffffff || dictLength < 0 || dictLength > 0xffffffff) {
+    throw new InvalidPackError(`HPK2 dict section exceeds uint32 bounds (${dictOffset}, ${dictLength})`);
+  }
+  w.u32le(dictOffset);
+  w.u32le(dictLength);
+  w.u32le(dictCrc32);
 
   const prefix = w.finish();
   if (prefix.byteLength !== HEADER_V2_BYTES - 4) {
@@ -328,13 +351,10 @@ export function decodeHeaderV2(bytes: Uint8Array): HexPackV2Header {
   const rootDirCrc32 = r.u32le();
   const metadataCrc32 = r.u32le();
   const filterCrc32 = r.u32le();
-  const resA = r.u32le();
-  const resB = r.u32le();
-  const resC = r.u32le();
+  const dictOffset = r.u32le();
+  const dictLength = r.u32le();
+  const dictCrc32 = r.u32le();
   const headerCrc32 = r.u32le();
-  if (resA !== 0 || resB !== 0 || resC !== 0) {
-    throw new InvalidPackError("Non-zero reserved bytes in HPK2 header");
-  }
 
   if (totalArchiveBytes < HEADER_V2_BYTES) {
     throw new InvalidPackError(`Invalid HPK2 totalArchiveBytes: ${totalArchiveBytes}`);
@@ -345,6 +365,8 @@ export function decodeHeaderV2(bytes: Uint8Array): HexPackV2Header {
   const hasLeafDirs = (flags & FLAG_HAS_LEAF_DIRS) !== 0;
   const hasFilter = (flags & FLAG_HAS_FILTER) !== 0;
   const hasTombstones = (flags & FLAG_HAS_TOMBSTONES) !== 0;
+  const hasSolidBlocks = (flags & FLAG_SOLID_BLOCKS) !== 0;
+  const hasDict = (flags & FLAG_HAS_DICT) !== 0;
 
   if (tombstoneCount > entryCount) {
     throw new InvalidPackError(
@@ -374,6 +396,16 @@ export function decodeHeaderV2(bytes: Uint8Array): HexPackV2Header {
     throw new InvalidPackError("Header omits HAS_FILTER but filter fields are non-zero");
   }
 
+  if (hasDict && dictLength === 0) {
+    throw new InvalidPackError("Header sets HAS_DICT but dictLength is 0");
+  }
+  if (!hasDict && (dictOffset !== 0 || dictLength !== 0 || dictCrc32 !== 0)) {
+    throw new InvalidPackError("Header omits HAS_DICT but dictionary fields (bytes 112..123) are non-zero");
+  }
+  if (hasDict && payloadCompressionId === 0) {
+    throw new InvalidPackError("Header sets HAS_DICT with payloadCompression='none'");
+  }
+
   if (mode === MODE_WHOLE) {
     if (
       leafDirsOffset !== 0 ||
@@ -381,7 +413,9 @@ export function decodeHeaderV2(bytes: Uint8Array): HexPackV2Header {
       dataOffset !== 0 ||
       dataLength !== 0 ||
       payloadCompressionId !== 0 ||
-      hasLeafDirs
+      hasLeafDirs ||
+      hasSolidBlocks ||
+      hasDict
     ) {
       throw new InvalidPackError("HPK2 Mode 0 header contains non-zero Mode 1 fields");
     }
@@ -391,6 +425,9 @@ export function decodeHeaderV2(bytes: Uint8Array): HexPackV2Header {
     }
     if (!hasLeafDirs && (leafDirsOffset !== 0 || leafDirsLength !== 0)) {
       throw new InvalidPackError("HPK2 omits HAS_LEAF_DIRS but leafDirs section is non-zero");
+    }
+    if (hasSolidBlocks && liveEntries > 0 && dataLength === 0) {
+      throw new InvalidPackError("HPK2 sets SOLID_BLOCKS with live entries but dataLength is 0");
     }
   }
 
@@ -416,6 +453,7 @@ export function decodeHeaderV2(bytes: Uint8Array): HexPackV2Header {
 
   addSection("metadata", metadataOffset, metadataLength, false);
   addSection("filter", filterOffset, filterLength, false);
+  addSection("dict", dictOffset, dictLength, false);
   addSection("rootDir", rootDirOffset, rootDirLength, true);
   addSection("leafDirs", leafDirsOffset, leafDirsLength, false);
   addSection("data", dataOffset, dataLength, false);
@@ -438,6 +476,7 @@ export function decodeHeaderV2(bytes: Uint8Array): HexPackV2Header {
           HEADER_V2_BYTES,
           metadataLength > 0 ? metadataOffset + metadataLength : 0,
           filterLength > 0 ? filterOffset + filterLength : 0,
+          dictLength > 0 ? dictOffset + dictLength : 0,
           rootDirOffset + rootDirLength,
           leafDirsLength > 0 ? leafDirsOffset + leafDirsLength : 0,
         );
@@ -453,6 +492,8 @@ export function decodeHeaderV2(bytes: Uint8Array): HexPackV2Header {
     hasLeafDirs,
     hasFilter,
     hasTombstones,
+    hasSolidBlocks,
+    hasDict,
     internalCompression,
     internalCompressionId,
     payloadCompression,
@@ -468,6 +509,8 @@ export function decodeHeaderV2(bytes: Uint8Array): HexPackV2Header {
     metadataLength,
     filterOffset,
     filterLength,
+    dictOffset,
+    dictLength,
     rootDirOffset,
     rootDirLength,
     leafDirsOffset,
@@ -479,6 +522,7 @@ export function decodeHeaderV2(bytes: Uint8Array): HexPackV2Header {
     rootDirCrc32,
     metadataCrc32,
     filterCrc32,
+    dictCrc32,
     headerCrc32,
   };
 }
@@ -496,6 +540,8 @@ export function liftV1Header(h: HexPackHeader): HexPackV2Header {
     hasLeafDirs: h.hasLeafDirs,
     hasFilter: false,
     hasTombstones: false,
+    hasSolidBlocks: false,
+    hasDict: false,
     internalCompression: h.internalCompression,
     internalCompressionId: h.internalCompressionId,
     payloadCompression: h.payloadCompression,
@@ -511,6 +557,8 @@ export function liftV1Header(h: HexPackHeader): HexPackV2Header {
     metadataLength: h.metadataLength,
     filterOffset: 0,
     filterLength: 0,
+    dictOffset: 0,
+    dictLength: 0,
     rootDirOffset: h.rootDirOffset,
     rootDirLength: h.rootDirLength,
     leafDirsOffset: h.leafDirsOffset,
@@ -522,6 +570,7 @@ export function liftV1Header(h: HexPackHeader): HexPackV2Header {
     rootDirCrc32: h.rootDirCrc32,
     metadataCrc32: h.metadataCrc32,
     filterCrc32: 0,
+    dictCrc32: 0,
     headerCrc32: h.headerCrc32,
   };
 }
@@ -551,30 +600,35 @@ export function decodeAnyHeader(bytes: Uint8Array): HexPackV2Header {
 }
 
 // ---------------------------------------------------------------------------
-// uint64 Tombstone-Aware Directory & Whole Body Codecs (used only when HAS_TOMBSTONES)
+// uint64 Tombstone & Solid-Block Directory Codecs
 // ---------------------------------------------------------------------------
 
 export interface U64V2DirectoryEntry extends DirectoryEntry {
   readonly tombstone: boolean;
+  /** Zero-based item index inside the solid block when `FLAG_SOLID_BLOCKS` is active (`0` otherwise). */
+  readonly itemIndex?: number | undefined;
 }
 
 export function encodeU64V2Directory(
   entries: readonly U64V2DirectoryEntry[],
   hasTombstones: boolean,
+  hasSolidBlocks = false,
 ): Uint8Array {
-  if (!hasTombstones) {
+  if (!hasTombstones && !hasSolidBlocks) {
     return encodeDirectory(entries);
   }
   const n = entries.length;
-  const w = new ByteWriter(Math.max(32, n * 11));
+  const w = new ByteWriter(Math.max(32, n * 12));
   w.varint(n);
   if (n === 0) return w.finish();
 
-  const tombBits = new Uint8Array(Math.ceil(n / 8));
-  for (let i = 0; i < n; i += 1) {
-    if (entries[i]!.tombstone) tombBits[i >>> 3]! |= 1 << (i & 7);
+  if (hasTombstones) {
+    const tombBits = new Uint8Array(Math.ceil(n / 8));
+    for (let i = 0; i < n; i += 1) {
+      if (entries[i]!.tombstone) tombBits[i >>> 3]! |= 1 << (i & 7);
+    }
+    w.bytes(tombBits);
   }
-  w.bytes(tombBits);
 
   let prevKey = 0n;
   for (let i = 0; i < n; i += 1) {
@@ -592,22 +646,54 @@ export function encodeU64V2Directory(
     prevKey = e.key;
   }
 
-  for (let i = 0; i < n; i += 1) w.varint(entries[i]!.runLength);
+  for (let i = 0; i < n; i += 1) {
+    const rl = entries[i]!.runLength;
+    if (hasSolidBlocks && rl === 0) {
+      throw new InvalidPackError("Leaf-pointer u64 directory cannot use solid-block encoding");
+    }
+    w.varint(rl);
+  }
   for (let i = 0; i < n; i += 1) w.varint(entries[i]!.tombstone ? 0 : entries[i]!.length);
 
-  let prevDataEnd: number | null = null;
-  for (let i = 0; i < n; i += 1) {
-    const e = entries[i]!;
-    if (e.tombstone) {
-      w.varintBigInt(0n);
-      continue;
+  if (hasSolidBlocks) {
+    // 0 = same block as previous live entry; 1 = contiguous next block; else offset + 2
+    let prevBlockOffset: number | null = null;
+    let prevBlockEnd: number | null = null;
+    for (let i = 0; i < n; i += 1) {
+      const e = entries[i]!;
+      if (e.tombstone) {
+        w.varintBigInt(0n);
+        continue;
+      }
+      if (prevBlockOffset !== null && e.offset === prevBlockOffset) {
+        w.varintBigInt(0n);
+      } else if (prevBlockEnd !== null && e.offset === prevBlockEnd) {
+        w.varintBigInt(1n);
+      } else {
+        w.varintBigInt(BigInt(e.offset) + 2n);
+      }
+      prevBlockOffset = e.offset;
+      prevBlockEnd = e.offset + e.length;
     }
-    if (e.runLength > 0 && prevDataEnd !== null && e.offset === prevDataEnd) {
-      w.varintBigInt(0n);
-    } else {
-      w.varintBigInt(BigInt(e.offset) + 1n);
+    for (let i = 0; i < n; i += 1) {
+      const e = entries[i]!;
+      w.varint(e.tombstone ? 0 : (e.itemIndex ?? 0));
     }
-    prevDataEnd = e.runLength > 0 ? e.offset + e.length : null;
+  } else {
+    let prevDataEnd: number | null = null;
+    for (let i = 0; i < n; i += 1) {
+      const e = entries[i]!;
+      if (e.tombstone) {
+        w.varintBigInt(0n);
+        continue;
+      }
+      if (e.runLength > 0 && prevDataEnd !== null && e.offset === prevDataEnd) {
+        w.varintBigInt(0n);
+      } else {
+        w.varintBigInt(BigInt(e.offset) + 1n);
+      }
+      prevDataEnd = e.runLength > 0 ? e.offset + e.length : null;
+    }
   }
 
   return w.finish();
@@ -618,12 +704,14 @@ export function decodeU64V2Directory(
   options: {
     readonly allowLeafPointers: boolean;
     readonly hasTombstones: boolean;
+    readonly hasSolidBlocks?: boolean | undefined;
     readonly leafDirsLength: number;
     readonly dataLength: number;
     readonly payloadCompressionId: number;
   },
 ): U64V2DirectoryEntry[] {
-  if (!options.hasTombstones) {
+  const hasSolid = Boolean(options.hasSolidBlocks);
+  if (!options.hasTombstones && !hasSolid) {
     return decodeDirectory(bytes, options).map((e) => ({ ...e, tombstone: false }));
   }
 
@@ -634,12 +722,14 @@ export function decodeU64V2Directory(
     return [];
   }
 
-  const bitsetBytes = Math.ceil(count / 8);
-  if (bitsetBytes + count * 4 > r.remaining) {
+  const bitsetBytes = options.hasTombstones ? Math.ceil(count / 8) : 0;
+  const perEntryMin = hasSolid ? 5 : 4;
+  if (bitsetBytes + count * perEntryMin > r.remaining) {
     throw new InvalidPackError(`u64 v2 directory entry count (${count}) exceeds buffer capacity`);
   }
-  const tombBits = r.slice(bitsetBytes);
-  const isTomb = (i: number): boolean => (tombBits[i >>> 3]! & (1 << (i & 7))) !== 0;
+  const tombBits = options.hasTombstones ? r.slice(bitsetBytes) : null;
+  const isTomb = (i: number): boolean =>
+    tombBits !== null && (tombBits[i >>> 3]! & (1 << (i & 7))) !== 0;
 
   const keys = new Array<bigint>(count);
   for (let i = 0; i < count; i += 1) {
@@ -658,6 +748,9 @@ export function decodeU64V2Directory(
     const rl = r.varint();
     if (rl === 0 && !options.allowLeafPointers) {
       throw new InvalidPackError("Leaf u64 v2 directory cannot contain leaf pointers");
+    }
+    if (rl === 0 && hasSolid) {
+      throw new InvalidPackError("Solid-block u64 v2 directory cannot contain leaf pointers");
     }
     if (rl === 0 && isTomb(i)) {
       throw new InvalidPackError("Leaf pointer cannot be marked as tombstone");
@@ -686,10 +779,76 @@ export function decodeU64V2Directory(
     const tomb = isTomb(i);
     if (rl === 0 && len === 0) throw new InvalidPackError("Leaf pointer has zero length");
     if (tomb && len !== 0) throw new InvalidPackError("Tombstone must have zero length");
-    if (!tomb && rl > 0 && len === 0 && options.payloadCompressionId !== 0) {
-      throw new InvalidPackError("Compressed data payload cannot have zero length");
+    if (!tomb && rl > 0 && len === 0 && (options.payloadCompressionId !== 0 || hasSolid)) {
+      throw new InvalidPackError(
+        hasSolid ? "Solid block entry cannot have zero length" : "Compressed data payload cannot have zero length",
+      );
     }
     lengths[i] = len;
+  }
+
+  if (hasSolid) {
+    const offsets = new Array<number>(count);
+    let prevBlockOffset: number | null = null;
+    let prevBlockEnd: number | null = null;
+    for (let i = 0; i < count; i += 1) {
+      const rawOff = r.varintBigInt();
+      const tomb = isTomb(i);
+      const len = lengths[i]!;
+      if (tomb) {
+        if (rawOff !== 0n) throw new InvalidPackError("Tombstone must have offset marker 0");
+        offsets[i] = 0;
+        continue;
+      }
+      let offsetBig: bigint;
+      if (rawOff === 0n) {
+        if (prevBlockOffset === null) {
+          throw new InvalidPackError("Invalid same-block offset marker (0) in u64 solid directory");
+        }
+        offsetBig = BigInt(prevBlockOffset);
+      } else if (rawOff === 1n) {
+        if (prevBlockEnd === null) {
+          throw new InvalidPackError("Invalid contiguous-block offset marker (1) in u64 solid directory");
+        }
+        offsetBig = BigInt(prevBlockEnd);
+      } else {
+        offsetBig = rawOff - 2n;
+      }
+      if (offsetBig > MAX_SAFE_BIGINT) {
+        throw new InvalidPackError("u64 v2 directory offset exceeds JS safe integer range");
+      }
+      const offset = Number(offsetBig);
+      if (offset < 0 || offset + len > options.dataLength) {
+        throw new InvalidPackError(`u64 v2 solid directory entry ${i} out of data bounds`);
+      }
+      offsets[i] = offset;
+      prevBlockOffset = offset;
+      prevBlockEnd = offset + len;
+    }
+
+    const entries = new Array<U64V2DirectoryEntry>(count);
+    for (let i = 0; i < count; i += 1) {
+      const itemIndex = r.varint();
+      const tomb = isTomb(i);
+      if (tomb && itemIndex !== 0) {
+        throw new InvalidPackError("Tombstone must have itemIndex 0");
+      }
+      entries[i] = tomb
+        ? { key: keys[i]!, offset: 0, length: 0, runLength: runLengths[i]!, tombstone: true, itemIndex: 0 }
+        : {
+            key: keys[i]!,
+            offset: offsets[i]!,
+            length: lengths[i]!,
+            runLength: runLengths[i]!,
+            tombstone: false,
+            itemIndex,
+          };
+    }
+
+    if (!r.done()) {
+      throw new InvalidPackError(`u64 v2 directory has ${r.remaining} trailing bytes`);
+    }
+    return entries;
   }
 
   const entries = new Array<U64V2DirectoryEntry>(count);
@@ -931,9 +1090,21 @@ export interface EncodeV2Options {
   readonly deduplicate?: boolean | undefined;
   /** 2D Hilbert curve order (`1..20`) when entries supply `coord`. Default `16`. */
   readonly hilbertOrder?: number | undefined;
+  /**
+   * Enable Mode-1 Hilbert Solid-Block Packing by grouping physically adjacent unique payloads into
+   * compressed solid blocks up to `solidBlockTargetBytes` uncompressed bytes (e.g. `65536` or `131072`).
+   * Omit or leave `undefined` for standard per-entry Mode-1 compression.
+   */
+  readonly solidBlockTargetBytes?: number | undefined;
+  /**
+   * Optional raw archive-level shared compression dictionary embedded in the `HPK2` prefix `dict`
+   * section (`FLAG_HAS_DICT`) and passed to `payloadCompression` codecs (e.g. trained `zstd` or
+   * `deflate-raw` dictionary). Requires `payloadCompression !== "none"`.
+   */
+  readonly dictionary?: Uint8Array | undefined;
   /** Optional JSON-serializable metadata or raw `Uint8Array`. */
   readonly metadata?: unknown;
-  /** Optional custom compression codecs. */
+  /** Optional custom compression codecs (e.g. `zstd`, `brotli`, or dictionary-capable `deflate-raw`). */
   readonly codecs?: CompressionCodecRegistry | undefined;
 }
 
@@ -942,9 +1113,11 @@ export interface EncodedPackV2Sections {
   readonly headerBytes: Uint8Array;
   readonly metadataBytes: Uint8Array;
   readonly filterBytes: Uint8Array;
+  readonly dictBytes: Uint8Array;
   readonly rootDirBytes: Uint8Array;
   readonly leafDirsBytes: Uint8Array;
   readonly dataBlobs: readonly Uint8Array[];
+  readonly solidBlockCount: number;
   readonly totalArchiveBytes: number;
 }
 
@@ -1049,6 +1222,29 @@ export async function encodePackV2Sections(
   const deduplicate = options?.deduplicate ?? true;
   const hilbertOrder = options?.hilbertOrder ?? DEFAULT_HILBERT_ORDER;
   const codecs = options?.codecs;
+  const solidBlockTargetBytes = options?.solidBlockTargetBytes;
+  if (solidBlockTargetBytes !== undefined) {
+    if (!Number.isSafeInteger(solidBlockTargetBytes) || solidBlockTargetBytes < 1) {
+      throw new HexPackError(
+        "INVALID_ARGUMENT",
+        `solidBlockTargetBytes must be a positive safe integer, got ${solidBlockTargetBytes}`,
+      );
+    }
+  }
+  const rawDictionary = options?.dictionary;
+  if (rawDictionary !== undefined && !(rawDictionary instanceof Uint8Array)) {
+    throw new HexPackError("INVALID_ARGUMENT", "dictionary must be a Uint8Array");
+  }
+  const hasInputDict = rawDictionary !== undefined && rawDictionary.byteLength > 0;
+  if (hasInputDict && payloadCompressionId === 0) {
+    throw new HexPackError(
+      "INVALID_ARGUMENT",
+      'Archive dictionary requires payloadCompression !== "none"',
+    );
+  }
+  if (hasInputDict && rawDictionary.byteLength > 0xffffffff) {
+    throw new HexPackError("INVALID_ARGUMENT", "dictionary exceeds 4 GiB header limit");
+  }
 
   const rawList = await collectAll(entriesInput);
 
@@ -1077,6 +1273,12 @@ export async function encodePackV2Sections(
     const val = tombstone ? null : item.value!;
     const precompressed = !tombstone && Boolean(item.precompressed) && payloadCompressionId !== 0;
     if (precompressed) {
+      if (solidBlockTargetBytes !== undefined) {
+        throw new HexPackError(
+          "INVALID_ARGUMENT",
+          "Cannot combine precompressed: true entries with solidBlockTargetBytes",
+        );
+      }
       if (!val || val.byteLength === 0) {
         throw new HexPackError("INVALID_ARGUMENT", "precompressed payload cannot be empty");
       }
@@ -1192,6 +1394,7 @@ export async function encodePackV2Sections(
   // Decide Mode 0 (WHOLE) vs Mode 1 (INDEXED).
   const canUseWhole =
     !hasAnyPrecompressed &&
+    !(hasInputDict && uniquePayloadCount > 0) &&
     (entryCount === 0 || (wholePackMaxBytes > 0 && rawPayloadTotal + entryCount * 20 <= wholePackMaxBytes * 2));
 
   if (canUseWhole) {
@@ -1233,6 +1436,8 @@ export async function encodePackV2Sections(
         metadataLength: meta.bytes.byteLength,
         filterOffset,
         filterLength: filterBytes.byteLength,
+        dictOffset: 0,
+        dictLength: 0,
         rootDirOffset,
         rootDirLength: wholeCompressed.byteLength,
         leafDirsOffset: 0,
@@ -1243,49 +1448,110 @@ export async function encodePackV2Sections(
         rootDirCrc32: crc32(wholeCompressed),
         metadataCrc32: meta.crc,
         filterCrc32,
+        dictCrc32: 0,
       });
       return {
         header: decodeHeaderV2(headerBytes),
         headerBytes,
         metadataBytes: meta.bytes,
         filterBytes,
+        dictBytes: EMPTY_BYTES,
         rootDirBytes: wholeCompressed,
         leafDirsBytes: EMPTY_BYTES,
         dataBlobs: [],
+        solidBlockCount: 0,
         totalArchiveBytes,
       };
     }
   }
 
   // --- Mode 1 (INDEXED) ---
+  const hasDict = hasInputDict && uniquePayloadCount > 0;
+  const dictBytes = hasDict ? rawDictionary.slice() : EMPTY_BYTES;
+  const dictOffset = hasDict ? HEADER_V2_BYTES + meta.bytes.byteLength + filterBytes.byteLength : 0;
+  const dictCrc32 = hasDict ? crc32(dictBytes) : 0;
+  const activeDict = hasDict ? dictBytes : undefined;
+  const actuallySolidBlocks = solidBlockTargetBytes !== undefined && uniquePayloadCount > 0;
+
   // Order unique blobs physically by Hilbert code (when coords present) or key order.
   const physicalOrder = Array.from({ length: uniquePayloadCount }, (_, i) => i);
   if (hasAnyCoord) {
     physicalOrder.sort((a, b) => uniqueHilbert[a]! - uniqueHilbert[b]! || a - b);
   }
 
-  const compressedBlobs = new Array<Uint8Array>(uniquePayloadCount);
-  for (let start = 0; start < uniquePayloadCount; start += COMPRESS_BATCH_SIZE) {
-    const end = Math.min(uniquePayloadCount, start + COMPRESS_BATCH_SIZE);
-    await Promise.all(
-      Array.from({ length: end - start }, async (_, idx) => {
-        const uIdx = physicalOrder[start + idx]!;
-        compressedBlobs[start + idx] = uniquePrecompressed[uIdx]
-          ? uniqueValues[uIdx]!
-          : await compressBytes(uniqueValues[uIdx]!, payloadCompression, codecs);
-      }),
-    );
-  }
-
   const uniqueOffset = new Float64Array(uniquePayloadCount);
   const uniqueLength = new Uint32Array(uniquePayloadCount);
+  const uniqueItemIndex = new Uint32Array(uniquePayloadCount);
+  let compressedBlobs: Uint8Array[];
+  let solidBlockCount = 0;
   let dataLength = 0;
-  for (let pos = 0; pos < uniquePayloadCount; pos += 1) {
-    const uIdx = physicalOrder[pos]!;
-    const blob = compressedBlobs[pos]!;
-    uniqueOffset[uIdx] = dataLength;
-    uniqueLength[uIdx] = blob.byteLength;
-    dataLength += blob.byteLength;
+
+  if (actuallySolidBlocks) {
+    // Partition physically ordered unique payloads into Hilbert solid blocks <= solidBlockTargetBytes.
+    const blockPlans: number[][] = [];
+    let curGroup: number[] = [];
+    let curRawBytes = 0;
+    for (let pos = 0; pos < uniquePayloadCount; pos += 1) {
+      const uIdx = physicalOrder[pos]!;
+      const itemLen = uniqueValues[uIdx]!.byteLength;
+      if (curGroup.length > 0 && curRawBytes + itemLen > solidBlockTargetBytes) {
+        blockPlans.push(curGroup);
+        curGroup = [];
+        curRawBytes = 0;
+      }
+      curGroup.push(uIdx);
+      curRawBytes += itemLen;
+    }
+    if (curGroup.length > 0) blockPlans.push(curGroup);
+
+    solidBlockCount = blockPlans.length;
+    compressedBlobs = new Array<Uint8Array>(solidBlockCount);
+    for (let start = 0; start < solidBlockCount; start += COMPRESS_BATCH_SIZE) {
+      const end = Math.min(solidBlockCount, start + COMPRESS_BATCH_SIZE);
+      await Promise.all(
+        Array.from({ length: end - start }, async (_, idx) => {
+          const bIdx = start + idx;
+          const group = blockPlans[bIdx]!;
+          const rawBlock = encodeSolidBlock(group.map((u) => uniqueValues[u]!));
+          compressedBlobs[bIdx] = await compressBytes(rawBlock, payloadCompression, codecs, activeDict);
+        }),
+      );
+    }
+
+    for (let bIdx = 0; bIdx < solidBlockCount; bIdx += 1) {
+      const group = blockPlans[bIdx]!;
+      const compBlock = compressedBlobs[bIdx]!;
+      const blockOffset = dataLength;
+      const blockLen = compBlock.byteLength;
+      for (let itemIdx = 0; itemIdx < group.length; itemIdx += 1) {
+        const uIdx = group[itemIdx]!;
+        uniqueOffset[uIdx] = blockOffset;
+        uniqueLength[uIdx] = blockLen;
+        uniqueItemIndex[uIdx] = itemIdx;
+      }
+      dataLength += blockLen;
+    }
+  } else {
+    compressedBlobs = new Array<Uint8Array>(uniquePayloadCount);
+    for (let start = 0; start < uniquePayloadCount; start += COMPRESS_BATCH_SIZE) {
+      const end = Math.min(uniquePayloadCount, start + COMPRESS_BATCH_SIZE);
+      await Promise.all(
+        Array.from({ length: end - start }, async (_, idx) => {
+          const uIdx = physicalOrder[start + idx]!;
+          compressedBlobs[start + idx] = uniquePrecompressed[uIdx]
+            ? uniqueValues[uIdx]!
+            : await compressBytes(uniqueValues[uIdx]!, payloadCompression, codecs, activeDict);
+        }),
+      );
+    }
+
+    for (let pos = 0; pos < uniquePayloadCount; pos += 1) {
+      const uIdx = physicalOrder[pos]!;
+      const blob = compressedBlobs[pos]!;
+      uniqueOffset[uIdx] = dataLength;
+      uniqueLength[uIdx] = blob.byteLength;
+      dataLength += blob.byteLength;
+    }
   }
 
   // Build Root (+ optional 2-level Leaf) Directory.
@@ -1301,22 +1567,31 @@ export async function encodePackV2Sections(
       const uIdx = entryToUnique[i]!;
       const offset = item.tombstone ? 0 : uniqueOffset[uIdx]!;
       const length = item.tombstone ? 0 : uniqueLength[uIdx]!;
+      const itemIndex = item.tombstone ? 0 : uniqueItemIndex[uIdx]!;
       const prev = flat.length > 0 ? flat[flat.length - 1] : undefined;
       if (
         prev &&
         prev.tombstone === item.tombstone &&
         prev.offset === offset &&
         prev.length === length &&
+        (prev.itemIndex ?? 0) === itemIndex &&
         prev.key + BigInt(prev.runLength) === item.u64Key
       ) {
         flat[flat.length - 1] = { ...prev, runLength: prev.runLength + 1 };
       } else {
-        flat.push({ key: item.u64Key, offset, length, runLength: 1, tombstone: item.tombstone });
+        flat.push({
+          key: item.u64Key,
+          offset,
+          length,
+          runLength: 1,
+          tombstone: item.tombstone,
+          ...(actuallySolidBlocks ? { itemIndex } : {}),
+        });
       }
     }
 
     const singleRoot = await compressBytes(
-      encodeU64V2Directory(flat, hasTombstones),
+      encodeU64V2Directory(flat, hasTombstones, actuallySolidBlocks),
       internalCompression,
       codecs,
     );
@@ -1333,7 +1608,7 @@ export async function encodePackV2Sections(
         for (let i = 0; i < flat.length; i += chunkSize) {
           const chunk = flat.slice(i, i + chunkSize);
           const leafComp = await compressBytes(
-            encodeU64V2Directory(chunk, hasTombstones),
+            encodeU64V2Directory(chunk, hasTombstones, actuallySolidBlocks),
             internalCompression,
             codecs,
           );
@@ -1348,7 +1623,7 @@ export async function encodePackV2Sections(
           leafOffsetCursor += leafComp.byteLength;
         }
         const candRoot = await compressBytes(
-          encodeU64V2Directory(rootPointers, false),
+          encodeU64V2Directory(rootPointers, false, false),
           internalCompression,
           codecs,
         );
@@ -1372,11 +1647,12 @@ export async function encodePackV2Sections(
         length: item.tombstone ? 0 : uniqueLength[uIdx]!,
         isLeafPointer: false,
         tombstone: item.tombstone,
+        ...(actuallySolidBlocks ? { itemIndex: item.tombstone ? 0 : uniqueItemIndex[uIdx]! } : {}),
       });
     }
 
     const singleRoot = await compressBytes(
-      encodeBytesDirectory(flat, { hasTombstones }),
+      encodeBytesDirectory(flat, { hasTombstones, hasSolidBlocks: actuallySolidBlocks }),
       internalCompression,
       codecs,
     );
@@ -1393,7 +1669,7 @@ export async function encodePackV2Sections(
         for (let i = 0; i < flat.length; i += chunkSize) {
           const chunk = flat.slice(i, i + chunkSize);
           const leafComp = await compressBytes(
-            encodeBytesDirectory(chunk, { hasTombstones }),
+            encodeBytesDirectory(chunk, { hasTombstones, hasSolidBlocks: actuallySolidBlocks }),
             internalCompression,
             codecs,
           );
@@ -1408,7 +1684,7 @@ export async function encodePackV2Sections(
           leafOffsetCursor += leafComp.byteLength;
         }
         const candRoot = await compressBytes(
-          encodeBytesDirectory(rootPointers, { hasTombstones: false }),
+          encodeBytesDirectory(rootPointers, { hasTombstones: false, hasSolidBlocks: false }),
           internalCompression,
           codecs,
         );
@@ -1428,8 +1704,11 @@ export async function encodePackV2Sections(
   if (hasLeafDirs) flags |= FLAG_HAS_LEAF_DIRS;
   if (hasFilter) flags |= FLAG_HAS_FILTER;
   if (hasTombstones) flags |= FLAG_HAS_TOMBSTONES;
+  if (actuallySolidBlocks) flags |= FLAG_SOLID_BLOCKS;
+  if (hasDict) flags |= FLAG_HAS_DICT;
 
-  const rootDirOffset = HEADER_V2_BYTES + meta.bytes.byteLength + filterBytes.byteLength;
+  const rootDirOffset =
+    HEADER_V2_BYTES + meta.bytes.byteLength + filterBytes.byteLength + dictBytes.byteLength;
   const leafDirsOffset = hasLeafDirs ? rootDirOffset + rootDirBytes.byteLength : 0;
   const dataOffset =
     dataLength > 0 ? rootDirOffset + rootDirBytes.byteLength + leafDirsBytes.byteLength : 0;
@@ -1450,6 +1729,8 @@ export async function encodePackV2Sections(
     metadataLength: meta.bytes.byteLength,
     filterOffset,
     filterLength: filterBytes.byteLength,
+    dictOffset,
+    dictLength: dictBytes.byteLength,
     rootDirOffset,
     rootDirLength: rootDirBytes.byteLength,
     leafDirsOffset,
@@ -1460,6 +1741,7 @@ export async function encodePackV2Sections(
     rootDirCrc32: crc32(rootDirBytes),
     metadataCrc32: meta.crc,
     filterCrc32,
+    dictCrc32,
   });
 
   return {
@@ -1467,9 +1749,11 @@ export async function encodePackV2Sections(
     headerBytes,
     metadataBytes: meta.bytes,
     filterBytes,
+    dictBytes,
     rootDirBytes,
     leafDirsBytes,
     dataBlobs: compressedBlobs,
+    solidBlockCount,
     totalArchiveBytes,
   };
 }
@@ -1490,6 +1774,7 @@ export async function encodePackV2(
   append(s.headerBytes);
   append(s.metadataBytes);
   append(s.filterBytes);
+  append(s.dictBytes);
   append(s.rootDirBytes);
   append(s.leafDirsBytes);
   for (const blob of s.dataBlobs) append(blob);
@@ -1573,6 +1858,7 @@ export interface VerifyV2Report {
 interface OpenedV2Archive {
   readonly header: HexPackV2Header;
   readonly filter: KeyFilter | null;
+  readonly dictionary: Uint8Array | null;
   readonly u64RootDir: readonly U64V2DirectoryEntry[] | null;
   readonly bytesRootDir: readonly BytesDirectoryEntry[] | null;
   readonly u64WholeMap: ReadonlyMap<bigint, { value: Uint8Array | null; tombstone: boolean }> | null;
@@ -1631,6 +1917,7 @@ export class HexPackV2Reader {
   private readonly openCache: SharedPromiseCache<OpenedV2Archive>;
   private readonly u64LeafCache: SharedPromiseCache<readonly U64V2DirectoryEntry[]>;
   private readonly bytesLeafCache: SharedPromiseCache<readonly BytesDirectoryEntry[]>;
+  private readonly solidBlockCache: SharedPromiseCache<readonly Uint8Array[]>;
 
   private etag: string | undefined;
   private activeVersion: string | null = null;
@@ -1680,11 +1967,16 @@ export class HexPackV2Reader {
         extStore as unknown as ByteLruCache<readonly BytesDirectoryEntry[]>,
         dedup,
       );
+      this.solidBlockCache = new SharedPromiseCache<readonly Uint8Array[]>(
+        extStore as unknown as ByteLruCache<readonly Uint8Array[]>,
+        dedup,
+      );
     } else {
       const cap = options?.cacheMaxBytes ?? DEFAULT_CACHE_MAX_BYTES;
       this.openCache = new SharedPromiseCache<OpenedV2Archive>(Number.MAX_SAFE_INTEGER, dedup);
       this.u64LeafCache = new SharedPromiseCache<readonly U64V2DirectoryEntry[]>(cap, dedup);
       this.bytesLeafCache = new SharedPromiseCache<readonly BytesDirectoryEntry[]>(cap, dedup);
+      this.solidBlockCache = new SharedPromiseCache<readonly Uint8Array[]>(cap, dedup);
     }
   }
 
@@ -1726,6 +2018,7 @@ export class HexPackV2Reader {
     this.openCache.deletePrefix(this.cachePrefix);
     this.u64LeafCache.deletePrefix(this.cachePrefix);
     this.bytesLeafCache.deletePrefix(this.cachePrefix);
+    this.solidBlockCache.deletePrefix(this.cachePrefix);
     this.etag = undefined;
     this.activeVersion = null;
     this.expectedArchiveSize = null;
@@ -1742,6 +2035,7 @@ export class HexPackV2Reader {
       this.openCache.deleteIf(openKey, (opened) => opened.version === staleVersion);
       this.u64LeafCache.deletePrefix(`${this.cachePrefix}${staleVersion}\0`);
       this.bytesLeafCache.deletePrefix(`${this.cachePrefix}${staleVersion}\0`);
+      this.solidBlockCache.deletePrefix(`${this.cachePrefix}${staleVersion}\0`);
     } else {
       this.openCache.delete(openKey);
     }
@@ -1991,11 +2285,12 @@ export class HexPackV2Reader {
           localFull = localPrefetch.subarray(0, header.totalArchiveBytes);
         }
 
-        // If filter + rootDir overflow initialPrefetch, fetch ONE single tail span [have, neededEnd)
-        // instead of 2 sequential Range GETs re-reading bytes already in localPrefetch!
+        // If filter + dict + rootDir overflow initialPrefetch, fetch ONE single tail span [have, neededEnd)
+        // instead of sequential Range GETs re-reading bytes already in localPrefetch!
         const filterEnd = header.hasFilter && header.filterLength > 0 ? header.filterOffset + header.filterLength : 0;
+        const dictEnd = header.hasDict && header.dictLength > 0 ? header.dictOffset + header.dictLength : 0;
         const rootEnd = header.rootDirOffset + header.rootDirLength;
-        const neededEnd = Math.max(filterEnd, rootEnd);
+        const neededEnd = Math.max(filterEnd, dictEnd, rootEnd);
         if (localFull === null && neededEnd > localPrefetch.byteLength) {
           const missingStart = localPrefetch.byteLength;
           const missingLen = neededEnd - missingStart;
@@ -2066,6 +2361,19 @@ export class HexPackV2Reader {
           filter = KeyFilter.decode(filterRaw);
         }
 
+        // Load & verify optional archive-level shared compression dictionary (copied cleanly off prefix buffer)
+        let dictionary: Uint8Array | null = null;
+        if (header.hasDict && header.dictLength > 0) {
+          const dictRaw = slicePrefix(header.dictOffset, header.dictLength);
+          const gotDictCrc = crc32(dictRaw);
+          if (gotDictCrc !== header.dictCrc32) {
+            throw new InvalidPackError(
+              `Dictionary CRC32 mismatch (expected 0x${header.dictCrc32.toString(16)}, got 0x${gotDictCrc.toString(16)})`,
+            );
+          }
+          dictionary = dictRaw.slice();
+        }
+
         // Load & verify Root Directory / Whole Body
         const rootRaw = slicePrefix(header.rootDirOffset, header.rootDirLength);
         const gotRootCrc = crc32(rootRaw);
@@ -2103,6 +2411,7 @@ export class HexPackV2Reader {
           u64RootDir = decodeU64V2Directory(rootDecomp, {
             allowLeafPointers: header.hasLeafDirs,
             hasTombstones: header.hasTombstones && !header.hasLeafDirs,
+            hasSolidBlocks: header.hasSolidBlocks && !header.hasLeafDirs,
             leafDirsLength: header.leafDirsLength,
             dataLength: header.dataLength,
             payloadCompressionId: header.payloadCompressionId,
@@ -2111,6 +2420,7 @@ export class HexPackV2Reader {
           bytesRootDir = decodeBytesDirectory(rootDecomp, {
             allowLeafPointers: header.hasLeafDirs,
             hasTombstones: header.hasTombstones && !header.hasLeafDirs,
+            hasSolidBlocks: header.hasSolidBlocks && !header.hasLeafDirs,
             leafDirsLength: header.leafDirsLength,
             dataLength: header.dataLength,
             payloadCompressionId: header.payloadCompressionId,
@@ -2121,6 +2431,7 @@ export class HexPackV2Reader {
         const opened: OpenedV2Archive = {
           header,
           filter,
+          dictionary,
           u64RootDir,
           bytesRootDir,
           u64WholeMap,
@@ -2128,7 +2439,7 @@ export class HexPackV2Reader {
           etag: localEtag,
           version,
         };
-        // Commit local buffers only after full header + filter + rootDir validation passes!
+        // Commit local buffers only after full header + filter + dict + rootDir validation passes!
         localFullToCommit = localFull;
         localPrefetchToCommit = localPrefetch;
 
@@ -2141,7 +2452,7 @@ export class HexPackV2Reader {
               : (u64RootDir?.length ?? 0) * 48;
         return {
           value: opened,
-          bytes: Math.max(256, header.filterLength + decodedDirBytes),
+          bytes: Math.max(256, header.filterLength + header.dictLength + decodedDirBytes),
         };
       },
       signal,
@@ -2166,6 +2477,13 @@ export class HexPackV2Reader {
   async getFilter(signal?: AbortSignal): Promise<KeyFilter | null> {
     const meter: CallMeter = { httpRequests: 0, bytesFetched: 0, usefulBytes: 0, cacheHits: 0, spansRequested: 0 };
     return (await this.open(meter, signal)).filter;
+  }
+
+  /** Return a copy of the embedded raw archive compression dictionary, or `null` when absent. */
+  async getDictionary(signal?: AbortSignal): Promise<Uint8Array | null> {
+    const meter: CallMeter = { httpRequests: 0, bytesFetched: 0, usefulBytes: 0, cacheHits: 0, spansRequested: 0 };
+    const dict = (await this.open(meter, signal)).dictionary;
+    return dict ? dict.slice() : null;
   }
 
   async getMetadataBytes(signal?: AbortSignal): Promise<Uint8Array | null> {
@@ -2228,6 +2546,7 @@ export class HexPackV2Reader {
         const entries = decodeU64V2Directory(decomp, {
           allowLeafPointers: false,
           hasTombstones: opened.header.hasTombstones,
+          hasSolidBlocks: opened.header.hasSolidBlocks,
           leafDirsLength: 0,
           dataLength: opened.header.dataLength,
           payloadCompressionId: opened.header.payloadCompressionId,
@@ -2267,6 +2586,7 @@ export class HexPackV2Reader {
         const entries = decodeBytesDirectory(decomp, {
           allowLeafPointers: false,
           hasTombstones: opened.header.hasTombstones,
+          hasSolidBlocks: opened.header.hasSolidBlocks,
           leafDirsLength: 0,
           dataLength: opened.header.dataLength,
           payloadCompressionId: opened.header.payloadCompressionId,
@@ -2277,6 +2597,125 @@ export class HexPackV2Reader {
     );
     if (loaded.fromCache) meter.cacheHits += 1;
     return loaded.value;
+  }
+
+  /**
+   * Resolve one or more Mode-1 data entries in parallel with range coalescing,
+   * archive-dictionary support, and bounded solid-block decoding & caching.
+   */
+  private async resolveMode1Entries(
+    opened: OpenedV2Archive,
+    entries: ReadonlyArray<{ readonly offset: number; readonly length: number; readonly itemIndex?: number | undefined }>,
+    meter: CallMeter,
+    options?: ReadCallOptions,
+    bypassCache?: boolean,
+  ): Promise<Uint8Array[]> {
+    if (entries.length === 0) return [];
+    const dict = opened.dictionary ?? undefined;
+
+    if (opened.header.hasSolidBlocks) {
+      // Deduplicate unique solid blocks across the batch and retain cached hits locally (no TOCTOU).
+      const uniqueBlocks = new Map<string, { absOffset: number; length: number; cacheKey: string }>();
+      for (const e of entries) {
+        const absOffset = opened.header.dataOffset + e.offset;
+        const bk = `${absOffset}:${e.length}`;
+        if (!uniqueBlocks.has(bk)) {
+          uniqueBlocks.set(bk, {
+            absOffset,
+            length: e.length,
+            cacheKey: `${this.cachePrefix}${opened.version}\0sblk:${e.offset}:${e.length}`,
+          });
+        }
+      }
+
+      const decodedBlocks = new Map<string, readonly Uint8Array[]>();
+      const uncachedSpans: RangeSpan[] = [];
+      const uncachedKeys: string[] = [];
+
+      for (const [bk, info] of uniqueBlocks) {
+        const cached = !bypassCache ? this.solidBlockCache.peek(info.cacheKey) : undefined;
+        if (cached) {
+          decodedBlocks.set(bk, cached);
+          meter.cacheHits += 1;
+        } else {
+          uncachedSpans.push({ offset: info.absOffset, length: info.length });
+          uncachedKeys.push(bk);
+        }
+      }
+
+      if (uncachedSpans.length > 0) {
+        const rawMap = await this.readCoalescedSpans(uncachedSpans, meter, options, bypassCache);
+        await Promise.all(
+          uncachedKeys.map(async (bk) => {
+            const info = uniqueBlocks.get(bk)!;
+            const raw = rawMap.get(bk)!;
+            meter.usefulBytes += raw.byteLength;
+            const decomp = await decompressBytes(
+              raw,
+              opened.header.payloadCompression,
+              this.maxDecompressedBytes,
+              this.codecs,
+              dict,
+            );
+            const items = decodeSolidBlock(decomp);
+            decodedBlocks.set(bk, items);
+            this.solidBlockCache.set(info.cacheKey, items, Math.max(64, decomp.byteLength));
+          }),
+        );
+      }
+
+      return entries.map((e) => {
+        const bk = `${opened.header.dataOffset + e.offset}:${e.length}`;
+        const items = decodedBlocks.get(bk)!;
+        const idx = e.itemIndex ?? 0;
+        if (idx < 0 || idx >= items.length) {
+          throw new InvalidPackError(
+            `Solid block itemIndex ${idx} out of bounds (block contains ${items.length} items)`,
+          );
+        }
+        return items[idx]!.slice();
+      });
+    }
+
+    // Standard per-entry Mode-1 path (supports optional archive dictionary)
+    const spans: RangeSpan[] = [];
+    const uniqueSpanKeys = new Set<string>();
+    for (const e of entries) {
+      const absOffset = opened.header.dataOffset + e.offset;
+      const sk = `${absOffset}:${e.length}`;
+      if (!uniqueSpanKeys.has(sk)) {
+        uniqueSpanKeys.add(sk);
+        spans.push({ offset: absOffset, length: e.length });
+      }
+    }
+
+    const rawMap = await this.readCoalescedSpans(spans, meter, options, bypassCache);
+    const decompCache = new Map<string, Uint8Array>();
+    await Promise.all(
+      Array.from(uniqueSpanKeys, async (sk) => {
+        const raw = rawMap.get(sk)!;
+        meter.usefulBytes += raw.byteLength;
+        const val = await decompressBytes(
+          raw,
+          opened.header.payloadCompression,
+          this.maxDecompressedBytes,
+          this.codecs,
+          dict,
+        );
+        decompCache.set(sk, val);
+      }),
+    );
+
+    const usedOnce = new Set<string>();
+    return entries.map((e) => {
+      const sk = `${opened.header.dataOffset + e.offset}:${e.length}`;
+      const val = decompCache.get(sk)!;
+      if (usedOnce.has(sk) || opened.header.payloadCompression === "none") {
+        return val.slice();
+      }
+      usedOnce.add(sk);
+      return val;
+    });
   }
 
   // --- uint64 Key Operations ---
@@ -2332,23 +2771,10 @@ export class HexPackV2Reader {
         return { key, value: null, tombstone: true, filterRejected: false, stats: finalizeStats(1, meter, startMs) };
       }
 
-      const raw = await this.readSpan(
-        opened.header.dataOffset + entry.offset,
-        entry.length,
-        meter,
-        options?.signal,
-        bypassCache,
-      );
-      meter.usefulBytes += raw.byteLength;
-      const value = await decompressBytes(
-        raw,
-        opened.header.payloadCompression,
-        this.maxDecompressedBytes,
-        this.codecs,
-      );
+      const [value] = await this.resolveMode1Entries(opened, [entry], meter, options, bypassCache);
       return {
         key,
-        value: opened.header.payloadCompression === "none" ? value.slice() : value,
+        value: value!,
         tombstone: false,
         filterRejected: false,
         stats: finalizeStats(1, meter, startMs),
@@ -2457,6 +2883,7 @@ export class HexPackV2Reader {
             leaf = decodeU64V2Directory(decomp, {
               allowLeafPointers: false,
               hasTombstones: opened.header.hasTombstones,
+              hasSolidBlocks: opened.header.hasSolidBlocks,
               leafDirsLength: 0,
               dataLength: opened.header.dataLength,
               payloadCompressionId: opened.header.payloadCompressionId,
@@ -2473,39 +2900,16 @@ export class HexPackV2Reader {
       }
 
       if (resolved.size > 0) {
-        const spans: RangeSpan[] = [];
-        for (const e of resolved.values()) {
-          spans.push({ offset: opened.header.dataOffset + e.offset, length: e.length });
-        }
-        const rawMap = await this.readCoalescedSpans(spans, meter, options, bypassCache);
-        const decompCache = new Map<string, Uint8Array>();
-        const usedOnce = new Set<string>();
-        const uniqueSpanKeys = new Set<string>();
-        for (const e of resolved.values()) {
-          uniqueSpanKeys.add(`${opened.header.dataOffset + e.offset}:${e.length}`);
-        }
-        await Promise.all(
-          Array.from(uniqueSpanKeys, async (sk) => {
-            const raw = rawMap.get(sk)!;
-            meter.usefulBytes += raw.byteLength;
-            const val = await decompressBytes(
-              raw,
-              opened.header.payloadCompression,
-              this.maxDecompressedBytes,
-              this.codecs,
-            );
-            decompCache.set(sk, val);
-          }),
+        const resolvedList = Array.from(resolved.entries());
+        const vals = await this.resolveMode1Entries(
+          opened,
+          resolvedList.map(([, e]) => e),
+          meter,
+          options,
+          bypassCache,
         );
-        for (const [k, e] of resolved) {
-          const sk = `${opened.header.dataOffset + e.offset}:${e.length}`;
-          const val = decompCache.get(sk)!;
-          if (usedOnce.has(sk) || opened.header.payloadCompression === "none") {
-            values.set(k, val.slice());
-          } else {
-            usedOnce.add(sk);
-            values.set(k, val);
-          }
+        for (let i = 0; i < resolvedList.length; i += 1) {
+          values.set(resolvedList[i]![0], vals[i]!);
         }
       }
 
@@ -2595,23 +2999,10 @@ export class HexPackV2Reader {
         return { key, value: null, tombstone: true, filterRejected: false, stats: finalizeStats(1, meter, startMs) };
       }
 
-      const raw = await this.readSpan(
-        opened.header.dataOffset + entry.offset,
-        entry.length,
-        meter,
-        options?.signal,
-        bypassCache,
-      );
-      meter.usefulBytes += raw.byteLength;
-      const value = await decompressBytes(
-        raw,
-        opened.header.payloadCompression,
-        this.maxDecompressedBytes,
-        this.codecs,
-      );
+      const [value] = await this.resolveMode1Entries(opened, [entry], meter, options, bypassCache);
       return {
         key,
-        value: opened.header.payloadCompression === "none" ? value.slice() : value,
+        value: value!,
         tombstone: false,
         filterRejected: false,
         stats: finalizeStats(1, meter, startMs),
@@ -2728,6 +3119,7 @@ export class HexPackV2Reader {
             leaf = decodeBytesDirectory(decomp, {
               allowLeafPointers: false,
               hasTombstones: opened.header.hasTombstones,
+              hasSolidBlocks: opened.header.hasSolidBlocks,
               leafDirsLength: 0,
               dataLength: opened.header.dataLength,
               payloadCompressionId: opened.header.payloadCompressionId,
@@ -2744,39 +3136,15 @@ export class HexPackV2Reader {
       }
 
       if (resolvedIndices.length > 0) {
-        const spans = resolvedIndices.map(({ entry }) => ({
-          offset: opened.header.dataOffset + entry.offset,
-          length: entry.length,
-        }));
-        const rawMap = await this.readCoalescedSpans(spans, meter, options, bypassCache);
-        const decompCache = new Map<string, Uint8Array>();
-        const usedOnce = new Set<string>();
-        const uniqueSpanKeys = new Set<string>();
-        for (const { entry } of resolvedIndices) {
-          uniqueSpanKeys.add(`${opened.header.dataOffset + entry.offset}:${entry.length}`);
-        }
-        await Promise.all(
-          Array.from(uniqueSpanKeys, async (sk) => {
-            const raw = rawMap.get(sk)!;
-            meter.usefulBytes += raw.byteLength;
-            const val = await decompressBytes(
-              raw,
-              opened.header.payloadCompression,
-              this.maxDecompressedBytes,
-              this.codecs,
-            );
-            decompCache.set(sk, val);
-          }),
+        const vals = await this.resolveMode1Entries(
+          opened,
+          resolvedIndices.map((r) => r.entry),
+          meter,
+          options,
+          bypassCache,
         );
-        for (const { idx, entry } of resolvedIndices) {
-          const sk = `${opened.header.dataOffset + entry.offset}:${entry.length}`;
-          const val = decompCache.get(sk)!;
-          if (usedOnce.has(sk) || opened.header.payloadCompression === "none") {
-            results[idx]!.value = val.slice();
-          } else {
-            usedOnce.add(sk);
-            results[idx]!.value = val;
-          }
+        for (let i = 0; i < resolvedIndices.length; i += 1) {
+          results[resolvedIndices[i]!.idx]!.value = vals[i]!;
         }
       }
 
@@ -2900,41 +3268,16 @@ export class HexPackV2Reader {
         }
       }
 
-      const spans: RangeSpan[] = [];
-      for (const e of matchedDirEntries) {
-        if (!e.tombstone) {
-          spans.push({ offset: opened.header.dataOffset + e.offset, length: e.length });
-        }
-      }
-      const rawMap =
-        spans.length > 0
-          ? await this.readCoalescedSpans(spans, meter, options, bypassCache)
-          : new Map<string, Uint8Array>();
-
-      const decompCache = new Map<string, Uint8Array>();
-      const usedOnce = new Set<string>();
+      const liveEntries = matchedDirEntries.filter((e) => !e.tombstone);
+      const liveVals = await this.resolveMode1Entries(opened, liveEntries, meter, options, bypassCache);
+      let liveCursor = 0;
       const out: BytesKeyValueOrTombstoneEntry[] = [];
       for (const e of matchedDirEntries) {
         if (e.tombstone) {
           out.push({ key: e.key, value: null, tombstone: true });
-          continue;
+        } else {
+          out.push({ key: e.key, value: liveVals[liveCursor++]!, tombstone: false });
         }
-        const sk = `${opened.header.dataOffset + e.offset}:${e.length}`;
-        let val = decompCache.get(sk);
-        if (!val) {
-          const raw = rawMap.get(sk)!;
-          meter.usefulBytes += raw.byteLength;
-          val = await decompressBytes(
-            raw,
-            opened.header.payloadCompression,
-            this.maxDecompressedBytes,
-            this.codecs,
-          );
-          decompCache.set(sk, val);
-        }
-        const copy = usedOnce.has(sk) || opened.header.payloadCompression === "none" ? val.slice() : val;
-        usedOnce.add(sk);
-        out.push({ key: e.key, value: copy, tombstone: false });
       }
 
       return { entries: out, stats: finalizeStats(1, meter, startMs) };
@@ -2993,33 +3336,21 @@ export class HexPackV2Reader {
       }
     }
 
-    const spans: RangeSpan[] = [];
-    for (const { entry } of expanded) {
-      if (!entry.tombstone) {
-        spans.push({ offset: opened.header.dataOffset + entry.offset, length: entry.length });
-      }
-    }
-    const rawMap =
-      spans.length > 0 ? await this.readCoalescedSpans(spans, meter, options) : new Map<string, Uint8Array>();
-    const decompCache = new Map<string, Uint8Array>();
-    const usedOnce = new Set<string>();
+    const liveExpanded = expanded.filter((x) => !x.entry.tombstone);
+    const liveVals = await this.resolveMode1Entries(
+      opened,
+      liveExpanded.map((x) => x.entry),
+      meter,
+      options,
+    );
+    let liveCursor = 0;
     const out: Array<{ key: bigint; value: Uint8Array | null; tombstone: boolean }> = [];
     for (const { key, entry } of expanded) {
       if (entry.tombstone) {
         out.push({ key, value: null, tombstone: true });
-        continue;
+      } else {
+        out.push({ key, value: liveVals[liveCursor++]!, tombstone: false });
       }
-      const sk = `${opened.header.dataOffset + entry.offset}:${entry.length}`;
-      let val = decompCache.get(sk);
-      if (!val) {
-        const raw = rawMap.get(sk)!;
-        meter.usefulBytes += raw.byteLength;
-        val = await decompressBytes(raw, opened.header.payloadCompression, this.maxDecompressedBytes, this.codecs);
-        decompCache.set(sk, val);
-      }
-      const copy = usedOnce.has(sk) || opened.header.payloadCompression === "none" ? val.slice() : val;
-      usedOnce.add(sk);
-      out.push({ key, value: copy, tombstone: false });
     }
     return { entries: out, stats: finalizeStats(1, meter, startMs) };
   }
@@ -3030,16 +3361,60 @@ export class HexPackV2Reader {
    */
   async readAllEntriesRaw(signal?: AbortSignal): Promise<{
     header: HexPackV2Header;
-    u64Entries?: Array<{ key: bigint; offset: number; length: number; rawValue?: Uint8Array | undefined; tombstone: boolean }>;
-    bytesEntries?: Array<{ key: Uint8Array; offset: number; length: number; rawValue?: Uint8Array | undefined; tombstone: boolean }>;
+    dictionary: Uint8Array | null;
+    u64Entries?: Array<{
+      key: bigint;
+      offset: number;
+      length: number;
+      itemIndex?: number | undefined;
+      rawValue?: Uint8Array | undefined;
+      tombstone: boolean;
+    }>;
+    bytesEntries?: Array<{
+      key: Uint8Array;
+      offset: number;
+      length: number;
+      itemIndex?: number | undefined;
+      rawValue?: Uint8Array | undefined;
+      tombstone: boolean;
+    }>;
     readRawSpan: (absOffset: number, length: number) => Promise<Uint8Array>;
+    readSolidBlock: (absOffset: number, length: number) => Promise<readonly Uint8Array[]>;
+    decompressRawPayload: (raw: Uint8Array) => Promise<Uint8Array>;
   }> {
     const meter: CallMeter = { httpRequests: 0, bytesFetched: 0, usefulBytes: 0, cacheHits: 0, spansRequested: 0 };
     const opened = await this.open(meter, signal);
     const readRawSpan = (absOffset: number, length: number) => this.readSpan(absOffset, length, meter, signal);
+    const decompressRawPayload = (raw: Uint8Array) =>
+      decompressBytes(
+        raw,
+        opened.header.payloadCompression,
+        this.maxDecompressedBytes,
+        this.codecs,
+        opened.dictionary ?? undefined,
+      );
+    const decodedSolidBlocks = new Map<string, readonly Uint8Array[]>();
+    const readSolidBlock = async (absOffset: number, length: number): Promise<readonly Uint8Array[]> => {
+      const bk = `${absOffset}:${length}`;
+      let items = decodedSolidBlocks.get(bk);
+      if (!items) {
+        const raw = await readRawSpan(absOffset, length);
+        const decomp = await decompressRawPayload(raw);
+        items = decodeSolidBlock(decomp);
+        decodedSolidBlocks.set(bk, items);
+      }
+      return items;
+    };
 
     if (opened.header.keyModeId === KEY_MODE_UINT64) {
-      const out: Array<{ key: bigint; offset: number; length: number; rawValue?: Uint8Array | undefined; tombstone: boolean }> = [];
+      const out: Array<{
+        key: bigint;
+        offset: number;
+        length: number;
+        itemIndex?: number | undefined;
+        rawValue?: Uint8Array | undefined;
+        tombstone: boolean;
+      }> = [];
       if (opened.header.mode === MODE_WHOLE) {
         for (const [k, hit] of opened.u64WholeMap!) {
           out.push({ key: k, offset: 0, length: hit.value?.byteLength ?? 0, rawValue: hit.value ?? undefined, tombstone: hit.tombstone });
@@ -3053,16 +3428,31 @@ export class HexPackV2Reader {
                 key: e.key + BigInt(i),
                 offset: opened.header.dataOffset + e.offset,
                 length: e.length,
+                ...(opened.header.hasSolidBlocks ? { itemIndex: e.itemIndex ?? 0 } : {}),
                 tombstone: e.tombstone,
               });
             }
           }
         }
       }
-      return { header: opened.header, u64Entries: out, readRawSpan };
+      return {
+        header: opened.header,
+        dictionary: opened.dictionary ? opened.dictionary.slice() : null,
+        u64Entries: out,
+        readRawSpan,
+        readSolidBlock,
+        decompressRawPayload,
+      };
     }
 
-    const out: Array<{ key: Uint8Array; offset: number; length: number; rawValue?: Uint8Array | undefined; tombstone: boolean }> = [];
+    const out: Array<{
+      key: Uint8Array;
+      offset: number;
+      length: number;
+      itemIndex?: number | undefined;
+      rawValue?: Uint8Array | undefined;
+      tombstone: boolean;
+    }> = [];
     if (opened.header.mode === MODE_WHOLE) {
       for (const e of opened.bytesWholeEntries!) {
         out.push({ key: e.key, offset: 0, length: e.value?.byteLength ?? 0, rawValue: e.value ?? undefined, tombstone: e.tombstone });
@@ -3075,19 +3465,28 @@ export class HexPackV2Reader {
             key: e.key,
             offset: opened.header.dataOffset + e.offset,
             length: e.length,
+            ...(opened.header.hasSolidBlocks ? { itemIndex: e.itemIndex ?? 0 } : {}),
             tombstone: e.tombstone,
           });
         }
       }
     }
-    return { header: opened.header, bytesEntries: out, readRawSpan };
+    return {
+      header: opened.header,
+      dictionary: opened.dictionary ? opened.dictionary.slice() : null,
+      bytesEntries: out,
+      readRawSpan,
+      readSolidBlock,
+      decompressRawPayload,
+    };
   }
 
-  /** Verify header, metadata, filter, directories, and optionally all Mode 1 payload blobs. */
+  /** Verify header, metadata, filter, dictionary, directories, and optionally all Mode 1 payloads/solid blocks. */
   async verify(options?: { readonly deep?: boolean | undefined; readonly signal?: AbortSignal | undefined }): Promise<VerifyV2Report> {
     const meter: CallMeter = { httpRequests: 0, bytesFetched: 0, usefulBytes: 0, cacheHits: 0, spansRequested: 0 };
     const opened = await this.open(meter, options?.signal);
     const issues: string[] = [];
+    const dict = opened.dictionary ?? undefined;
 
     if (opened.header.metadataLength > 0) {
       await this.getMetadataBytes(options?.signal);
@@ -3120,7 +3519,8 @@ export class HexPackV2Reader {
       }
     } else if (opened.header.keyModeId === KEY_MODE_UINT64) {
       rootEntryCount = opened.u64RootDir!.length;
-      const seenBlobs = new Map<string, RangeSpan>();
+      const seenPayloads = new Set<string>();
+      const seenBlobs = new Map<string, { span: RangeSpan; maxItemIndex: number }>();
       for (const re of opened.u64RootDir!) {
         const items =
           re.runLength === 0
@@ -3134,9 +3534,17 @@ export class HexPackV2Reader {
           if (e.tombstone) {
             verifiedTombstones += e.runLength;
           } else {
+            const itemIdx = opened.header.hasSolidBlocks ? (e.itemIndex ?? 0) : 0;
+            seenPayloads.add(`${e.offset}:${e.length}:${itemIdx}`);
             const bk = `${e.offset}:${e.length}`;
-            if (!seenBlobs.has(bk)) {
-              seenBlobs.set(bk, { offset: opened.header.dataOffset + e.offset, length: e.length });
+            const cur = seenBlobs.get(bk);
+            if (!cur) {
+              seenBlobs.set(bk, {
+                span: { offset: opened.header.dataOffset + e.offset, length: e.length },
+                maxItemIndex: itemIdx,
+              });
+            } else if (itemIdx > cur.maxItemIndex) {
+              cur.maxItemIndex = itemIdx;
             }
           }
           if (opened.filter) {
@@ -3152,23 +3560,38 @@ export class HexPackV2Reader {
       if (verifiedEntries !== opened.header.entryCount) {
         issues.push(`Verified entry count (${verifiedEntries}) != header (${opened.header.entryCount})`);
       }
-      if (seenBlobs.size !== opened.header.uniquePayloadCount) {
-        issues.push(`Unique blob count (${seenBlobs.size}) != header (${opened.header.uniquePayloadCount})`);
+      if (seenPayloads.size !== opened.header.uniquePayloadCount) {
+        issues.push(`Unique payload count (${seenPayloads.size}) != header (${opened.header.uniquePayloadCount})`);
       }
       if (options?.deep && seenBlobs.size > 0) {
         const rawMap = await this.readCoalescedSpans(
-          Array.from(seenBlobs.values()),
+          Array.from(seenBlobs.values(), (b) => b.span),
           meter,
           { signal: options.signal, maxSpanBytes: 8 * 1024 * 1024, maxRequests: 64 },
         );
-        for (const sp of seenBlobs.values()) {
-          const raw = rawMap.get(`${sp.offset}:${sp.length}`)!;
-          await decompressBytes(raw, opened.header.payloadCompression, this.maxDecompressedBytes, this.codecs);
+        for (const { span, maxItemIndex } of seenBlobs.values()) {
+          const raw = rawMap.get(`${span.offset}:${span.length}`)!;
+          const decomp = await decompressBytes(
+            raw,
+            opened.header.payloadCompression,
+            this.maxDecompressedBytes,
+            this.codecs,
+            dict,
+          );
+          if (opened.header.hasSolidBlocks) {
+            const decoded = decodeSolidBlock(decomp);
+            if (maxItemIndex >= decoded.length) {
+              issues.push(
+                `Solid block at offset ${span.offset} has ${decoded.length} items, but directory references index ${maxItemIndex}`,
+              );
+            }
+          }
         }
       }
     } else {
       rootEntryCount = opened.bytesRootDir!.length;
-      const seenBlobs = new Map<string, RangeSpan>();
+      const seenPayloads = new Set<string>();
+      const seenBlobs = new Map<string, { span: RangeSpan; maxItemIndex: number }>();
       for (const re of opened.bytesRootDir!) {
         const items =
           re.isLeafPointer
@@ -3182,9 +3605,17 @@ export class HexPackV2Reader {
           if (e.tombstone) {
             verifiedTombstones += 1;
           } else {
+            const itemIdx = opened.header.hasSolidBlocks ? (e.itemIndex ?? 0) : 0;
+            seenPayloads.add(`${e.offset}:${e.length}:${itemIdx}`);
             const bk = `${e.offset}:${e.length}`;
-            if (!seenBlobs.has(bk)) {
-              seenBlobs.set(bk, { offset: opened.header.dataOffset + e.offset, length: e.length });
+            const cur = seenBlobs.get(bk);
+            if (!cur) {
+              seenBlobs.set(bk, {
+                span: { offset: opened.header.dataOffset + e.offset, length: e.length },
+                maxItemIndex: itemIdx,
+              });
+            } else if (itemIdx > cur.maxItemIndex) {
+              cur.maxItemIndex = itemIdx;
             }
           }
           if (opened.filter && !opened.filter.mightContainBytes(e.key)) {
@@ -3195,18 +3626,32 @@ export class HexPackV2Reader {
       if (verifiedEntries !== opened.header.entryCount) {
         issues.push(`Verified byte entry count (${verifiedEntries}) != header (${opened.header.entryCount})`);
       }
-      if (seenBlobs.size !== opened.header.uniquePayloadCount) {
-        issues.push(`Unique blob count (${seenBlobs.size}) != header (${opened.header.uniquePayloadCount})`);
+      if (seenPayloads.size !== opened.header.uniquePayloadCount) {
+        issues.push(`Unique payload count (${seenPayloads.size}) != header (${opened.header.uniquePayloadCount})`);
       }
       if (options?.deep && seenBlobs.size > 0) {
         const rawMap = await this.readCoalescedSpans(
-          Array.from(seenBlobs.values()),
+          Array.from(seenBlobs.values(), (b) => b.span),
           meter,
           { signal: options.signal, maxSpanBytes: 8 * 1024 * 1024, maxRequests: 64 },
         );
-        for (const sp of seenBlobs.values()) {
-          const raw = rawMap.get(`${sp.offset}:${sp.length}`)!;
-          await decompressBytes(raw, opened.header.payloadCompression, this.maxDecompressedBytes, this.codecs);
+        for (const { span, maxItemIndex } of seenBlobs.values()) {
+          const raw = rawMap.get(`${span.offset}:${span.length}`)!;
+          const decomp = await decompressBytes(
+            raw,
+            opened.header.payloadCompression,
+            this.maxDecompressedBytes,
+            this.codecs,
+            dict,
+          );
+          if (opened.header.hasSolidBlocks) {
+            const decoded = decodeSolidBlock(decomp);
+            if (maxItemIndex >= decoded.length) {
+              issues.push(
+                `Solid block at offset ${span.offset} has ${decoded.length} items, but directory references index ${maxItemIndex}`,
+              );
+            }
+          }
         }
       }
     }

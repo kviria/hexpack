@@ -1,11 +1,9 @@
 import { compareBytes, normalizeBytesKey, type BytesKeyInput } from "./bytes-directory.js";
-import { decompressBytes } from "./compression.js";
 import { encodePack } from "./encoder.js";
-import { HexPackError } from "./errors.js";
+import { HexPackError, InvalidPackError } from "./errors.js";
 import { resolveKeyKindId } from "./header.js";
 import { parseKey } from "./keys.js";
 import {
-  DEFAULT_MAX_DECOMPRESSED_BYTES,
   MODE_INDEXED,
   type ByteSource,
   type CompressionName,
@@ -71,12 +69,25 @@ function bytesKeyMapKey(bytes: Uint8Array): string {
   return out;
 }
 
+function bytesEqual(a: Uint8Array | null | undefined, b: Uint8Array | null | undefined): boolean {
+  const aEmpty = !a || a.byteLength === 0;
+  const bEmpty = !b || b.byteLength === 0;
+  if (aEmpty && bEmpty) return true;
+  if (aEmpty || bEmpty) return false;
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 /**
  * General-purpose zero-recompress archive splicer (`splicePack()`).
  *
  * Updates a base `HPK1` or `HPK2` archive with `upserts` and `deletes`, copying every untouched
- * Mode-1 compressed payload slice verbatim (`precompressed: true`) with zero decompression and
- * zero recompression when `payloadCompression` matches the base archive.
+ * Mode-1 per-entry compressed payload slice verbatim (`precompressed: true`) with zero
+ * decompression and zero recompression when `payloadCompression` and dictionary match the base
+ * archive (and seamlessly unpacking/repacking solid-block or transcoded archives when needed).
  */
 export async function splicePack(options: SplicePackOptions): Promise<SplicePackResult> {
   const targetFormat = options.targetFormat ?? "hpk2";
@@ -102,8 +113,22 @@ export async function splicePack(options: SplicePackOptions): Promise<SplicePack
   const payloadCompression: CompressionName =
     options.encodeOptions?.payloadCompression ??
     (baseHeader.mode === MODE_INDEXED ? baseHeader.payloadCompression : "gzip");
+  const targetDictionary =
+    options.encodeOptions?.dictionary !== undefined
+      ? options.encodeOptions.dictionary
+      : targetFormat === "hpk2" &&
+          baseHeader.hasDict &&
+          payloadCompression === baseHeader.payloadCompression
+        ? (rawDump.dictionary ?? undefined)
+        : undefined;
+  const targetSolid = options.encodeOptions?.solidBlockTargetBytes !== undefined;
+  const sameDict = bytesEqual(rawDump.dictionary, targetDictionary);
   const canZeroRecompress =
-    baseHeader.mode === MODE_INDEXED && payloadCompression === baseHeader.payloadCompression;
+    baseHeader.mode === MODE_INDEXED &&
+    !baseHeader.hasSolidBlocks &&
+    !targetSolid &&
+    payloadCompression === baseHeader.payloadCompression &&
+    sameDict;
   const forceIndexed = canZeroRecompress && payloadCompression !== "none";
 
   let reusedEntries = 0;
@@ -162,22 +187,28 @@ export async function splicePack(options: SplicePackOptions): Promise<SplicePack
 
       reusedEntries += 1;
       if (baseHeader.mode === MODE_INDEXED) {
-        const rawBlob = await readBaseBlob(baseEntry.offset, baseEntry.length);
-        reusedRawBytes += rawBlob.byteLength;
-        if (canZeroRecompress) {
-          finalEntries.push({
-            key: baseEntry.key,
-            value: rawBlob,
-            precompressed: payloadCompression !== "none",
-          });
+        if (baseHeader.hasSolidBlocks) {
+          const items = await rawDump.readSolidBlock(baseEntry.offset, baseEntry.length);
+          const idx = baseEntry.itemIndex ?? 0;
+          const item = items[idx];
+          if (!item) {
+            throw new InvalidPackError(`Solid block itemIndex ${idx} out of bounds during splicePack`);
+          }
+          reusedRawBytes += item.byteLength;
+          finalEntries.push({ key: baseEntry.key, value: item.slice(), precompressed: false });
         } else {
-          const decomp = await decompressBytes(
-            rawBlob,
-            baseHeader.payloadCompression,
-            DEFAULT_MAX_DECOMPRESSED_BYTES,
-            options.encodeOptions?.codecs,
-          );
-          finalEntries.push({ key: baseEntry.key, value: decomp, precompressed: false });
+          const rawBlob = await readBaseBlob(baseEntry.offset, baseEntry.length);
+          reusedRawBytes += rawBlob.byteLength;
+          if (canZeroRecompress) {
+            finalEntries.push({
+              key: baseEntry.key,
+              value: rawBlob,
+              precompressed: payloadCompression !== "none",
+            });
+          } else {
+            const decomp = await rawDump.decompressRawPayload(rawBlob);
+            finalEntries.push({ key: baseEntry.key, value: decomp, precompressed: false });
+          }
         }
       } else {
         const val = baseEntry.rawValue ?? new Uint8Array(0);
@@ -215,6 +246,7 @@ export async function splicePack(options: SplicePackOptions): Promise<SplicePack
             keyMode: "uint64",
             keyKind: options.encodeOptions?.keyKind ?? baseHeader.keyKind,
             payloadCompression,
+            dictionary: targetDictionary,
             wholePackMaxBytes: forceIndexed ? 0 : options.encodeOptions?.wholePackMaxBytes,
           });
 
@@ -268,22 +300,28 @@ export async function splicePack(options: SplicePackOptions): Promise<SplicePack
 
     reusedEntries += 1;
     if (baseHeader.mode === MODE_INDEXED) {
-      const rawBlob = await readBaseBlob(baseEntry.offset, baseEntry.length);
-      reusedRawBytes += rawBlob.byteLength;
-      if (canZeroRecompress) {
-        finalEntries.push({
-          key: baseEntry.key,
-          value: rawBlob,
-          precompressed: payloadCompression !== "none",
-        });
+      if (baseHeader.hasSolidBlocks) {
+        const items = await rawDump.readSolidBlock(baseEntry.offset, baseEntry.length);
+        const idx = baseEntry.itemIndex ?? 0;
+        const item = items[idx];
+        if (!item) {
+          throw new InvalidPackError(`Solid block itemIndex ${idx} out of bounds during splicePack`);
+        }
+        reusedRawBytes += item.byteLength;
+        finalEntries.push({ key: baseEntry.key, value: item.slice(), precompressed: false });
       } else {
-        const decomp = await decompressBytes(
-          rawBlob,
-          baseHeader.payloadCompression,
-          DEFAULT_MAX_DECOMPRESSED_BYTES,
-          options.encodeOptions?.codecs,
-        );
-        finalEntries.push({ key: baseEntry.key, value: decomp, precompressed: false });
+        const rawBlob = await readBaseBlob(baseEntry.offset, baseEntry.length);
+        reusedRawBytes += rawBlob.byteLength;
+        if (canZeroRecompress) {
+          finalEntries.push({
+            key: baseEntry.key,
+            value: rawBlob,
+            precompressed: payloadCompression !== "none",
+          });
+        } else {
+          const decomp = await rawDump.decompressRawPayload(rawBlob);
+          finalEntries.push({ key: baseEntry.key, value: decomp, precompressed: false });
+        }
       }
     } else {
       const val = baseEntry.rawValue ?? new Uint8Array(0);
@@ -308,6 +346,7 @@ export async function splicePack(options: SplicePackOptions): Promise<SplicePack
     keyMode: "bytes",
     keyKind: options.encodeOptions?.keyKind ?? baseHeader.keyKind,
     payloadCompression,
+    dictionary: targetDictionary,
     wholePackMaxBytes: forceIndexed ? 0 : options.encodeOptions?.wholePackMaxBytes,
   });
 

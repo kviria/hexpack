@@ -16,6 +16,7 @@ const NAME_TO_ID: Record<CompressionName, CompressionId> = {
   gzip: 1,
   "deflate-raw": 2,
   zstd: 3,
+  brotli: 4,
 };
 
 const ID_TO_NAME: Record<CompressionId, CompressionName> = {
@@ -23,6 +24,7 @@ const ID_TO_NAME: Record<CompressionId, CompressionName> = {
   1: "gzip",
   2: "deflate-raw",
   3: "zstd",
+  4: "brotli",
 };
 
 export function compressionNameToId(name: CompressionName): CompressionId {
@@ -34,7 +36,7 @@ export function compressionNameToId(name: CompressionName): CompressionId {
 }
 
 export function compressionIdToName(id: number): CompressionName {
-  if (id === 0 || id === 1 || id === 2 || id === 3) {
+  if (id === 0 || id === 1 || id === 2 || id === 3 || id === 4) {
     return ID_TO_NAME[id];
   }
   throw new UnsupportedCompressionError(id);
@@ -174,10 +176,18 @@ export async function compressBytes(
   data: Uint8Array,
   compression: CompressionName,
   codecs?: CompressionCodecRegistry,
+  dictionary?: Uint8Array,
 ): Promise<Uint8Array> {
+  const activeDict = dictionary && dictionary.byteLength > 0 ? dictionary : undefined;
   const custom = resolveCustomCodec(compression, codecs);
   if (custom) {
-    return custom.compress(data);
+    return custom.compress(data, activeDict);
+  }
+  if (activeDict) {
+    throw new UnsupportedCompressionError(
+      NAME_TO_ID[compression],
+      `Dictionary compression for "${compression}" requires a custom codec registered via options.codecs["${compression}"]`,
+    );
   }
   switch (compression) {
     case "none":
@@ -190,6 +200,11 @@ export async function compressBytes(
         3,
         'Compression codec "zstd" requires a custom codec registered via options.codecs.zstd',
       );
+    case "brotli":
+      throw new UnsupportedCompressionError(
+        4,
+        'Compression codec "brotli" requires a custom codec registered via options.codecs.brotli',
+      );
   }
 }
 
@@ -198,14 +213,22 @@ export async function decompressBytes(
   compression: CompressionName,
   maxBytes: number,
   codecs?: CompressionCodecRegistry,
+  dictionary?: Uint8Array,
 ): Promise<Uint8Array> {
+  const activeDict = dictionary && dictionary.byteLength > 0 ? dictionary : undefined;
   const custom = resolveCustomCodec(compression, codecs);
   if (custom) {
-    const out = await custom.decompress(data, maxBytes);
+    const out = await custom.decompress(data, maxBytes, activeDict);
     if (out.byteLength > maxBytes) {
       throw new DecompressionLimitError(maxBytes);
     }
     return out;
+  }
+  if (activeDict) {
+    throw new UnsupportedCompressionError(
+      NAME_TO_ID[compression],
+      `Dictionary decompression for "${compression}" requires a custom codec registered via options.codecs["${compression}"]`,
+    );
   }
   switch (compression) {
     case "none":
@@ -220,6 +243,11 @@ export async function decompressBytes(
       throw new UnsupportedCompressionError(
         3,
         'Compression codec "zstd" requires a custom codec registered via options.codecs.zstd',
+      );
+    case "brotli":
+      throw new UnsupportedCompressionError(
+        4,
+        'Compression codec "brotli" requires a custom codec registered via options.codecs.brotli',
       );
   }
 }

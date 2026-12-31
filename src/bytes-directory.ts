@@ -62,11 +62,15 @@ export interface BytesDirectoryEntry {
   readonly isLeafPointer: boolean;
   /** `true` when this entry marks a deleted key (delta tombstone). */
   readonly tombstone: boolean;
+  /** Zero-based item index inside the solid block when `FLAG_SOLID_BLOCKS` is active (`0` otherwise). */
+  readonly itemIndex?: number | undefined;
 }
 
 export interface BytesDirectoryEncodeOptions {
   /** Include a compact tombstone bitset (`ceil(n/8)` bytes) when `true`. */
   readonly hasTombstones: boolean;
+  /** Encode solid-block `(blockOffset, blockLength, itemIndex)` pointers when `true`. */
+  readonly hasSolidBlocks?: boolean | undefined;
   /** Periodic full-key restart interval (default `16`). */
   readonly restartInterval?: number | undefined;
 }
@@ -74,6 +78,7 @@ export interface BytesDirectoryEncodeOptions {
 export interface BytesDirectoryDecodeOptions {
   readonly allowLeafPointers: boolean;
   readonly hasTombstones: boolean;
+  readonly hasSolidBlocks?: boolean | undefined;
   readonly leafDirsLength: number;
   readonly dataLength: number;
   readonly payloadCompressionId: number;
@@ -99,9 +104,8 @@ export function encodeBytesDirectory(
 
   w.varint(restartInterval);
 
-  // Column 1: Entry type/tombstone bitset(s)
-  // Bit 0 of leaf-flag byte stream is emitted only if any leaf pointer exists; for simplicity and
-  // deterministic parsing we emit a 1-byte mode mask: bit0 = hasLeafPointersInBlock, bit1 = hasTombstonesInBlock.
+  // Column 1: Entry type/tombstone/solid-block bitset(s)
+  // 1-byte mode mask: bit0 = hasLeafPointersInBlock, bit1 = hasTombstonesInBlock, bit2 = hasSolidBlocksInBlock.
   let anyLeaf = false;
   let anyTombstone = false;
   for (let i = 0; i < n; i += 1) {
@@ -111,7 +115,11 @@ export function encodeBytesDirectory(
   if (anyTombstone && !options.hasTombstones) {
     throw new InvalidPackError("Tombstone entry encountered while hasTombstones=false");
   }
-  const blockFlags = (anyLeaf ? 1 : 0) | (anyTombstone ? 2 : 0);
+  const hasSolid = Boolean(options.hasSolidBlocks) && !anyLeaf;
+  if (options.hasSolidBlocks && anyLeaf) {
+    throw new InvalidPackError("Leaf-pointer byte directory cannot set hasSolidBlocks");
+  }
+  const blockFlags = (anyLeaf ? 1 : 0) | (anyTombstone ? 2 : 0) | (hasSolid ? 4 : 0);
   w.u8(blockFlags);
 
   const bitsetBytes = Math.ceil(n / 8);
@@ -153,20 +161,48 @@ export function encodeBytesDirectory(
     w.varint(e.tombstone ? 0 : e.length);
   }
 
-  // Column 4: offsets (0 = contiguous after previous non-leaf non-tombstone entry; else offset + 1)
-  let prevDataEnd: number | null = null;
-  for (let i = 0; i < n; i += 1) {
-    const e = entries[i]!;
-    if (e.tombstone) {
-      w.varintBigInt(0n);
-      continue;
+  // Column 4: offsets
+  // Standard mode: 0 = contiguous after previous non-leaf non-tombstone entry; else offset + 1.
+  // Solid-block mode: 0 = same block as previous live entry; 1 = contiguous next block; else offset + 2.
+  if (hasSolid) {
+    let prevBlockOffset: number | null = null;
+    let prevBlockEnd: number | null = null;
+    for (let i = 0; i < n; i += 1) {
+      const e = entries[i]!;
+      if (e.tombstone) {
+        w.varintBigInt(0n);
+        continue;
+      }
+      if (prevBlockOffset !== null && e.offset === prevBlockOffset) {
+        w.varintBigInt(0n);
+      } else if (prevBlockEnd !== null && e.offset === prevBlockEnd) {
+        w.varintBigInt(1n);
+      } else {
+        w.varintBigInt(BigInt(e.offset) + 2n);
+      }
+      prevBlockOffset = e.offset;
+      prevBlockEnd = e.offset + e.length;
     }
-    if (!e.isLeafPointer && prevDataEnd !== null && e.offset === prevDataEnd) {
-      w.varintBigInt(0n);
-    } else {
-      w.varintBigInt(BigInt(e.offset) + 1n);
+    // Column 5 (solid-block mode only): itemIndex within the solid block (0 for tombstones)
+    for (let i = 0; i < n; i += 1) {
+      const e = entries[i]!;
+      w.varint(e.tombstone ? 0 : (e.itemIndex ?? 0));
     }
-    prevDataEnd = e.isLeafPointer ? null : e.offset + e.length;
+  } else {
+    let prevDataEnd: number | null = null;
+    for (let i = 0; i < n; i += 1) {
+      const e = entries[i]!;
+      if (e.tombstone) {
+        w.varintBigInt(0n);
+        continue;
+      }
+      if (!e.isLeafPointer && prevDataEnd !== null && e.offset === prevDataEnd) {
+        w.varintBigInt(0n);
+      } else {
+        w.varintBigInt(BigInt(e.offset) + 1n);
+      }
+      prevDataEnd = e.isLeafPointer ? null : e.offset + e.length;
+    }
   }
 
   return w.finish();
@@ -193,21 +229,32 @@ export function decodeBytesDirectory(
     throw new InvalidPackError("Byte directory restartInterval must be >= 1");
   }
   const blockFlags = r.u8();
-  if ((blockFlags & ~3) !== 0) {
+  if ((blockFlags & ~7) !== 0) {
     throw new InvalidPackError(`Unknown byte directory blockFlags: 0x${blockFlags.toString(16)}`);
   }
   const anyLeaf = (blockFlags & 1) !== 0;
   const anyTombstone = (blockFlags & 2) !== 0;
+  const anySolid = (blockFlags & 4) !== 0;
   if (anyLeaf && !options.allowLeafPointers) {
     throw new InvalidPackError("Leaf byte directory cannot contain nested leaf pointers");
   }
   if (anyTombstone && !options.hasTombstones) {
     throw new InvalidPackError("Byte directory contains tombstones without HAS_TOMBSTONES flag");
   }
+  if (anySolid && !options.hasSolidBlocks) {
+    throw new InvalidPackError("Byte directory sets solid-block flag without FLAG_SOLID_BLOCKS");
+  }
+  if (anySolid && anyLeaf) {
+    throw new InvalidPackError("Byte directory cannot combine leaf pointers with solid blocks");
+  }
+  if (!anySolid && options.hasSolidBlocks && !anyLeaf) {
+    throw new InvalidPackError("Solid-block byte directory is missing solid-block block flag");
+  }
 
-  // Every entry needs at least 4 bytes (shared, suffixLen, length, offset).
+  // Every entry needs at least 4 bytes (shared, suffixLen, length, offset) + 1 byte itemIndex when solid.
   const bitsetBytes = Math.ceil(count / 8);
-  const minRequired = (anyLeaf ? bitsetBytes : 0) + (anyTombstone ? bitsetBytes : 0) + count * 4;
+  const perEntryMin = anySolid ? 5 : 4;
+  const minRequired = (anyLeaf ? bitsetBytes : 0) + (anyTombstone ? bitsetBytes : 0) + count * perEntryMin;
   if (minRequired > r.remaining) {
     throw new InvalidPackError(
       `Byte directory entry count (${count}) exceeds buffer capacity (${r.remaining} bytes)`,
@@ -272,10 +319,72 @@ export function decodeBytesDirectory(
     if (tomb && len !== 0) {
       throw new InvalidPackError(`Tombstone entry ${i} must have zero length`);
     }
-    if (!leaf && !tomb && len === 0 && options.payloadCompressionId !== 0) {
-      throw new InvalidPackError("Compressed payload entry cannot have zero length");
+    if (!leaf && !tomb && len === 0 && (options.payloadCompressionId !== 0 || anySolid)) {
+      throw new InvalidPackError(
+        anySolid ? "Solid block entry cannot have zero length" : "Compressed payload entry cannot have zero length",
+      );
     }
     lengths[i] = len;
+  }
+
+  const offsets = new Array<number>(count);
+  if (anySolid) {
+    let prevBlockOffset: number | null = null;
+    let prevBlockEnd: number | null = null;
+    for (let i = 0; i < count; i += 1) {
+      const rawOffset = r.varintBigInt();
+      const tomb = isTomb(i);
+      const len = lengths[i]!;
+      if (tomb) {
+        if (rawOffset !== 0n) {
+          throw new InvalidPackError(`Tombstone entry ${i} must have offset marker 0`);
+        }
+        offsets[i] = 0;
+        continue;
+      }
+      let offsetBig: bigint;
+      if (rawOffset === 0n) {
+        if (prevBlockOffset === null) {
+          throw new InvalidPackError(`Invalid same-block offset marker (0) at entry ${i}`);
+        }
+        offsetBig = BigInt(prevBlockOffset);
+      } else if (rawOffset === 1n) {
+        if (prevBlockEnd === null) {
+          throw new InvalidPackError(`Invalid contiguous-block offset marker (1) at entry ${i}`);
+        }
+        offsetBig = BigInt(prevBlockEnd);
+      } else {
+        offsetBig = rawOffset - 2n;
+      }
+      if (offsetBig > MAX_SAFE_BIGINT) {
+        throw new InvalidPackError("Byte directory entry offset exceeds JS safe integer range");
+      }
+      const offset = Number(offsetBig);
+      if (offset < 0 || offset + len > options.dataLength) {
+        throw new InvalidPackError(
+          `Byte directory solid block entry ${i} [${offset}, ${offset + len}) exceeds data length ${options.dataLength}`,
+        );
+      }
+      offsets[i] = offset;
+      prevBlockOffset = offset;
+      prevBlockEnd = offset + len;
+    }
+
+    const entries = new Array<BytesDirectoryEntry>(count);
+    for (let i = 0; i < count; i += 1) {
+      const itemIndex = r.varint();
+      const tomb = isTomb(i);
+      if (tomb && itemIndex !== 0) {
+        throw new InvalidPackError(`Tombstone entry ${i} must have itemIndex 0`);
+      }
+      entries[i] = tomb
+        ? { key: keys[i]!, offset: 0, length: 0, isLeafPointer: false, tombstone: true, itemIndex: 0 }
+        : { key: keys[i]!, offset: offsets[i]!, length: lengths[i]!, isLeafPointer: false, tombstone: false, itemIndex };
+    }
+    if (!r.done()) {
+      throw new InvalidPackError(`Byte directory has ${r.remaining} unexpected trailing bytes`);
+    }
+    return entries;
   }
 
   const entries = new Array<BytesDirectoryEntry>(count);

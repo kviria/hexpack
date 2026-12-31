@@ -32,7 +32,8 @@ MIME type: `application/vnd.hexpack+octet-stream` (or `application/octet-stream`
   - `0x01`: `gzip` (RFC 1952)
   - `0x02`: `deflate-raw` (RFC 1951 raw DEFLATE stream)
   - `0x03`: `zstd` (RFC 8878, pluggable codec)
-  - `0x04..0xFF`: reserved
+  - `0x04`: `brotli` (RFC 7932, pluggable codec)
+  - `0x05..0xFF`: reserved
 
 ---
 
@@ -199,31 +200,33 @@ When `CLUSTERED` is set, writers place unique payload blobs in ascending 2D Hilb
 
 Status: **Draft v2.0** (100% backward compatible with `HPK1` readers via magic auto-detection)
 
-`HPK2` extends `HPK1` into a general-purpose serverless object-store storage engine adding five native capabilities while preserving prefix-first Range reads and zero-dependency simplicity:
+`HPK2` extends `HPK1` into a general-purpose serverless object-store storage engine adding seven native capabilities while preserving prefix-first Range reads and zero-dependency simplicity:
 
 1. **Embedded Binary Fuse8 Membership Filter (`~9.04 bits/key`, `0%` false negatives):** Stored uncompressed right after Metadata for `O(1)` zero-copy decode and `0`-GET negative rejection on delta layers and sparse misses.
 2. **Native Prefix-Compressed Byte / UTF-8 String Keys (`keyMode = 1`):** SSTable-style restart-interval prefix-compressed directories with `getBytes()`, `getManyBytes()`, and ordered `scanPrefix()`.
 3. **Native Deletion Tombstones (`HAS_TOMBSTONES`):** Packed 1-bit-per-entry tombstone bitsets cleanly distinguishing empty 0-byte payloads from deleted keys in delta overlays.
 4. **Stateless Base + Delta Overlay & Zero-Recompress `splicePack()`:** Layered reads (`[deltaN, ..., delta1, base]`) work seamlessly across mixed `HPK2` deltas over `HPK1` or `HPK2` bases; `splicePack()` copies untouched compressed blobs verbatim.
 5. **Serverless Co-Located IVF Vector & Bitflag Primitive (`IVF1`):** Quantized `int8` and SimHash binary vectors grouped by spherical k-means centroids inside `HPK2` for `1–3` Range GET serverless filtered vector search.
+6. **Hilbert Solid-Block Packing (`SOLID_BLOCKS`):** Groups physically adjacent Mode-1 payloads into compressed solid-block frames addressed by `(blockOffset, blockCompressedLength, itemIndex)` with zero prefix block table.
+7. **Archive-Level Shared Compression Dictionary (`HAS_DICT`):** Stores a raw CRC32-verified dictionary in the initial prefix (`0` extra Range GETs) passed to `payloadCompression` codecs (e.g. `zstd`, `deflate-raw`).
 
 ## 10. Fixed 128-Byte `HPK2` Header
 
-Layout order: `Header (128 B)` -> `Metadata (opt.)` -> `Filter (opt., raw)` -> `Root Directory / Whole Body` -> `Leaf Dirs (opt.)` -> `Data Section (opt.)`.
+Layout order: `Header (128 B)` -> `Metadata (opt.)` -> `Filter (opt., raw)` -> `Dictionary (opt., raw)` -> `Root Directory / Whole Body` -> `Leaf Dirs (opt.)` -> `Data Section (opt.)`.
 
 | Offset | Size | Type | Field | Description |
 |---:|---:|---|---|---|
 | `0` | `4` | `bytes` | `magic` | ASCII `"HPK2"` (`0x48 0x50 0x4B 0x32`) |
 | `4` | `1` | `uint8` | `version` | MUST be `2` |
 | `5` | `1` | `uint8` | `mode` | `0 = WHOLE`, `1 = INDEXED` |
-| `6` | `1` | `uint8` | `flags` | `0x01 CLUSTERED`, `0x02 DEDUPLICATED`, `0x04 HAS_LEAF_DIRS`, `0x08 HAS_FILTER`, `0x10 HAS_TOMBSTONES` |
+| `6` | `1` | `uint8` | `flags` | `0x01 CLUSTERED`, `0x02 DEDUPLICATED`, `0x04 HAS_LEAF_DIRS`, `0x08 HAS_FILTER`, `0x10 HAS_TOMBSTONES`, `0x20 SOLID_BLOCKS`, `0x40 HAS_DICT` |
 | `7` | `1` | `uint8` | `internalCompression` | Codec for Metadata, Directories, Mode-0 Whole Body |
-| `8` | `1` | `uint8` | `payloadCompression` | Codec for Mode-1 payloads (`0` in Mode 0) |
+| `8` | `1` | `uint8` | `payloadCompression` | Codec for Mode-1 payloads / solid blocks (`0` in Mode 0) |
 | `9` | `1` | `uint8` | `keyMode` | `0 = uint64`, `1 = bytes` |
 | `10` | `1` | `uint8` | `keyKind` | Advisory hint (`0..3` as HPK1, `4=utf8`, `5=bytes`, `6=ivf_cluster`) |
 | `11` | `1` | `uint8` | `reserved0` | MUST be `0` |
 | `12` | `4` | `uint32` | `entryCount` | Total logical entries (including tombstones) |
-| `16` | `4` | `uint32` | `uniquePayloadCount` | Distinct live payload blobs (`<= entryCount - tombstoneCount`) |
+| `16` | `4` | `uint32` | `uniquePayloadCount` | Distinct live logical payloads (`<= entryCount - tombstoneCount`) |
 | `20` | `4` | `uint32` | `tombstoneCount` | Number of deleted-key tombstones |
 | `24` | `8` | `uint64` | `metadataOffset` | Metadata byte offset (`0` if absent) |
 | `32` | `4` | `uint32` | `metadataLength` | Metadata on-disk byte length |
@@ -239,8 +242,15 @@ Layout order: `Header (128 B)` -> `Metadata (opt.)` -> `Filter (opt., raw)` -> `
 | `100` | `4` | `uint32` | `rootDirCrc32` | IEEE CRC32 of raw Root Directory / Whole Body |
 | `104` | `4` | `uint32` | `metadataCrc32` | IEEE CRC32 of raw Metadata (`0` if absent) |
 | `108` | `4` | `uint32` | `filterCrc32` | IEEE CRC32 of raw Filter bytes (`0` if absent) |
-| `112` | `12` | `bytes` | `reserved1` | MUST be all `0` |
+| `112` | `4` | `uint32` | `dictOffset` | Raw Dictionary section offset (`0` if `HAS_DICT` unset) |
+| `116` | `4` | `uint32` | `dictLength` | Raw Dictionary section byte length (`0` if `HAS_DICT` unset) |
+| `120` | `4` | `uint32` | `dictCrc32` | IEEE CRC32 of raw Dictionary bytes (`0` if `HAS_DICT` unset) |
 | `124` | `4` | `uint32` | `headerCrc32` | IEEE CRC32 of bytes `[0, 124)` |
+
+Header invariants for `SOLID_BLOCKS` and `HAS_DICT`:
+- Neither `SOLID_BLOCKS` nor `HAS_DICT` may be set in Mode 0 (`WHOLE`).
+- When `HAS_DICT` is unset, `dictOffset`, `dictLength`, and `dictCrc32` (bytes `112..123`) MUST all be `0`.
+- When `HAS_DICT` is set, `dictLength` MUST be `> 0`, `payloadCompression` MUST be `!= 0`, and `[dictOffset, dictOffset + dictLength)` MUST be verified against `dictCrc32`.
 
 ## 11. Embedded Filter Section (`HAS_FILTER`)
 
@@ -257,19 +267,25 @@ All directory and Mode 0 bodies are compressed with `internalCompression`.
 ### 12.1 Mode 1 Byte Key Directory (`keyMode = 1`)
 1. `count` (`varint`)
 2. `restartInterval` (`varint >= 1`, default `16`)
-3. `blockFlags` (`u8`: bit `0` = leaf pointers present, bit `1` = tombstones present)
+3. `blockFlags` (`u8`: bit `0` = leaf pointers present, bit `1` = tombstones present, bit `2` = solid-block pointers present; bits `0` and `2` are mutually exclusive)
 4. Optional `leafBits[ceil(count / 8)]` and `tombBits[ceil(count / 8)]`
 5. `count` prefix-compressed keys: `[sharedPrefixLen: varint][suffixLen: varint][suffixBytes]`, with `sharedPrefixLen = 0` at every `i % restartInterval == 0`. Keys MUST be strictly ascending in unsigned byte lexicographical order.
-6. `lengths[count]` (`varint`; `0` for tombstones)
-7. `offsets[count]` (`u64 varint`; `0` for tombstones or contiguous data entries, else `offset + 1`).
+6. `lengths[count]` (`varint`; `0` for tombstones; `> 0` for solid-block pointers)
+7. `offsets[count]` (`u64 varint`):
+   - Standard mode (bit `2` clear): `0` for tombstones or contiguous data entries, else `offset + 1`.
+   - Solid-block mode (bit `2` set): `0` for tombstones or same solid block as previous live entry; `1` for contiguous next solid block (`prevBlockOffset + prevBlockLength`); else `offset + 2`.
+8. `itemIndices[count]` (`varint`, present ONLY when bit `2` is set): zero-based item index within the referenced solid block (`0` for tombstones).
 
-### 12.2 Mode 1 `uint64` Tombstone-Aware Directory (`keyMode = 0` + `HAS_TOMBSTONES`)
-Used for leaf blocks (or single-level root blocks) when `HAS_TOMBSTONES` is set. Two-level `uint64` Root Directories contain only leaf pointers and use standard `HPK1` directory encoding without `tombBits`:
-1. `count` (`varint`), `tombBits[ceil(count / 8)]`
+### 12.2 Mode 1 `uint64` Tombstone / Solid-Block Directory (`keyMode = 0` + `HAS_TOMBSTONES` or `SOLID_BLOCKS`)
+Used for leaf blocks (or single-level root blocks) when `HAS_TOMBSTONES` or `SOLID_BLOCKS` is set. Two-level `uint64` Root Directories contain only leaf pointers (`runLength == 0`) and use standard `HPK1` directory encoding without `tombBits` or `itemIndices`:
+1. `count` (`varint`), optional `tombBits[ceil(count / 8)]` (present ONLY when `HAS_TOMBSTONES` is set)
 2. Delta-encoded ascending `u64` keys (`varintBigInt`)
-3. `runLengths[count]` (`varint`; never merges tombstones with live runs)
-4. `lengths[count]` (`varint`; `0` for tombstones)
-5. `offsets[count]` (`u64 varint`; `0` for tombstones or contiguous data runs, else `offset + 1`).
+3. `runLengths[count]` (`varint`; never merges tombstones or differing `itemIndex` values into one run)
+4. `lengths[count]` (`varint`; `0` for tombstones; compressed solid-block byte length when `SOLID_BLOCKS` is set)
+5. `offsets[count]` (`u64 varint`):
+   - Without `SOLID_BLOCKS`: `0` for tombstones or contiguous data runs, else `offset + 1`.
+   - With `SOLID_BLOCKS`: `0` for tombstones or same solid block as previous live entry; `1` for contiguous next solid block; else `offset + 2`.
+6. `itemIndices[count]` (`varint`, present ONLY when `SOLID_BLOCKS` is set): zero-based item index inside the decoded solid block (`0` for tombstones).
 
 ### 12.3 Mode 0 (`WHOLE`) Bodies with Tombstones / Byte Keys
 - **`uint64` + `HAS_TOMBSTONES`:** `[count: varint][tombBits[ceil(count/8)]][deltaKeys...]` followed by either `[lengths[count]][livePayloads...]` (non-dedup) or `[valueIndices[count]][uniqueCount: varint][uniqueLengths[uniqueCount]][uniquePayloads...]` (dedup).
@@ -279,3 +295,21 @@ Used for leaf blocks (or single-level root blocks) when `HAS_TOMBSTONES` is set.
 
 - Key `0n`: `[u32le "IVF1"][u16le dim][u16le clusters][u8 quantization (0=int8, 1=binary)][u16le binaryBits][u32le seed][u32le totalItems][Int8Array centroids[clusters * dim]]`.
 - Keys `1n .. clusters`: `[u32le count][u16le vecByteLen][u64le ids[count]][u64le attrFlags[count]][u8 vectors[count * vecByteLen]][varint payloadLen[count]][payloadBytes...]`.
+
+## 14. Mode 1 Solid-Block Frame & Shared Dictionary (`SOLID_BLOCKS`, `HAS_DICT`)
+
+### 14.1 Solid-Block Frame (`SOLID_BLOCKS`)
+When `FLAG_SOLID_BLOCKS` (`0x20`) is set, each physical blob in the Mode-1 Data Section is a compressed **Solid Block** containing `1` or more physically adjacent unique payloads (typically ordered along the 2D Hilbert curve when `CLUSTERED` is set).
+
+After decompressing `[dataOffset + entry.offset, dataOffset + entry.offset + entry.length)` with `payloadCompression` (and the archive dictionary if `HAS_DICT` is set), the uncompressed frame layout is:
+
+1. `itemCount` (`varint`, MUST be `>= 1`)
+2. `itemLengths[itemCount]` (`varint`): uncompressed byte length of each item (`0` permitted)
+3. `itemPayloads`: concatenation of `itemCount` raw item slices.
+
+Readers MUST verify that `sum(itemLengths)` equals the exact remaining bytes (no truncation or trailing bytes) and that `entry.itemIndex < itemCount`. Readers SHOULD deduplicate solid-block fetches across multi-key batches and cache decoded solid blocks in a bounded LRU cache so subsequent neighborhood lookups hit RAM with zero additional Range GETs.
+
+### 14.2 Shared Compression Dictionary (`HAS_DICT`)
+When `FLAG_HAS_DICT` (`0x40`) is set, raw dictionary bytes at `[dictOffset, dictOffset + dictLength)` are stored uncompressed immediately after the Filter section (before Root Directory) so a single initial prefix Range GET retrieves Header, Metadata, Filter, Dictionary, and Root Directory together (`0` extra GETs).
+
+Readers MUST verify `crc32(dictBytes) === header.dictCrc32` before passing `dictBytes` to the `payloadCompression` codec for Mode-1 payloads or solid blocks. Internal sections (Metadata, Root/Leaf Directories) are never compressed with the payload dictionary.

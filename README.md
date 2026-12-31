@@ -1,8 +1,8 @@
 # @kviria/hexpack
 
-Zero-dependency single-file binary archive format (`HPK1` v1 + `HPK2` v2), encoder, HTTP Range reader, layered overlay engine, zero-recompress splicer, serverless IVF vector index, and CLI inspector for discrete `uint64` (H3 / S2 / Quadkey) and UTF-8/byte string key-value lookups in TypeScript.
+Zero-dependency single-file binary archive format (`HPK1` v1 + `HPK2` v2), encoder, HTTP Range reader, Hilbert solid-block packer, shared compression dictionary engine, layered overlay reader, zero-recompress splicer, serverless IVF vector index, and CLI inspector for discrete `uint64` (H3 / S2 / Quadkey) and UTF-8/byte string key-value lookups in TypeScript.
 
-Built on pure Web Standards (`CompressionStream`, `DecompressionStream`, `fetch`, `Uint8Array`, `BigInt`) with zero native addons or WebAssembly (`11.0 KiB` minified+gzipped reader bundle) — verified in **Node.js `>= 20`**, **modern browsers**, and **request-isolated edge workers**, and compatible with any Web-Standard JavaScript runtime.
+Built on pure Web Standards (`CompressionStream`, `DecompressionStream`, `fetch`, `Uint8Array`, `BigInt`) with zero external dependencies, zero native addons, and zero `node:*` imports in the core entrypoint — verified in **Node.js `>= 20`**, **modern browsers**, and **request-isolated edge workers**, with optional zero-dependency `node:zlib` Brotli / Deflate+Dict / Zstd+Dict codecs exported from `@kviria/hexpack/node`.
 
 ---
 
@@ -218,15 +218,54 @@ Measured with `npm run bench` on **Node.js `v24.22.3`**.
 
 ---
 
-## `HPK2` v2 Engine (`v0.7.0+` — 100% Backward Compatible with `HPK1`)
+## `HPK2` v2 Engine (`v0.7.0+` / `v0.8.0` — 100% Backward Compatible with `HPK1`)
 
-`HPK2` adds five capabilities over `HPK1` while keeping `HexPackV2Reader` 100% able to read existing `HPK1` archives automatically:
+`HPK2` extends `HPK1` while keeping `HexPackV2Reader` 100% able to read existing `HPK1` archives automatically:
 
+- **Hilbert Solid-Block Packing (`solidBlockTargetBytes`, `FLAG_SOLID_BLOCKS`):** Groups physically adjacent Mode-1 payloads along the 2D Hilbert curve into compressed solid blocks addressed by `(blockOffset, blockCompressedLength, itemIndex)` with zero prefix block table. Cuts small/medium archive size by **18–92%** while caching decoded solid blocks in a bounded LRU so subsequent neighborhood reads take **0 HTTP Range GETs**.
+- **Archive-Level Shared Compression Dictionary (`dictionary`, `FLAG_HAS_DICT`):** Embeds a raw CRC32-verified dictionary in the initial prefix right after the Filter (`0` extra Range GETs) and passes it to `payloadCompression` codecs (`zstd`, `deflate-raw`, or custom codecs).
+- **First-Class Brotli (`id = 4`) & Zero-Dependency Node.js Codecs (`@kviria/hexpack/node`):** Exports `nodeBrotliCodec`, `nodeDeflateDictCodec`, `nodeZstdCodec` (native Node.js `>= 22.15` `node:zlib` with dictionary support), and `nodeCodecs()`, wired automatically into `npx hexpack inspect | verify | diff`.
 - **Embedded Binary Fuse8 Filter (`KeyFilter`):** Stored uncompressed right after Metadata (`~9.04 bits/key`, `0%` false negatives, `~0.39%` false positives) for `0`-GET negative misses on sparse archives and delta overlays.
 - **Native Prefix-Compressed Byte / UTF-8 Keys (`keyMode: "bytes"`):** SSTable-style restart-interval directories with `getBytes()`, `getManyBytes()`, and ordered `scanPrefix()`.
 - **Deletion Tombstones & Stateless Layered Overlays (`openLayeredPack([delta, base])`):** Apply monthly deltas and tombstones on top of immutable `HPK1` or `HPK2` base archives with zero rewrites.
-- **Zero-Recompress Incremental Compaction (`splicePack` / `splicePackFile`):** Copy untouched compressed payload blobs verbatim without decompression or recompression.
+- **Zero-Recompress Incremental Compaction (`splicePack` / `splicePackFile`):** Copy untouched per-entry compressed payload blobs verbatim (preserving dictionaries automatically) without decompression or recompression, and transparently repack solid-block archives when updated.
 - **Serverless Filtered IVF Vector Search (`encodeIVFPack` / `searchIVF`):** Co-locate `int8` or SimHash binary vectors and 64-bit attribute bitflags inside `HPK2` for `1–3` Range GET vector + bitflag search on edge workers.
+
+### Solid Blocks, Shared Dictionary & Built-in Node Codecs (`v0.8.0`)
+
+```ts
+import { encodePackV2, HexPackV2Reader } from "@kviria/hexpack";
+import { nodeCodecs } from "@kviria/hexpack/node";
+
+const codecs = nodeCodecs({ brotliQuality: 6, zstdLevel: 15, deflateLevel: 9 });
+
+// Hilbert Solid-Block Packing + optional shared compression dictionary
+const archive = await encodePackV2(entries, {
+  keyMode: "uint64",
+  keyKind: "h3",
+  wholePackMaxBytes: 0,
+  solidBlockTargetBytes: 96 * 1024, // group Hilbert-adjacent entries into ~96 KiB solid blocks
+  payloadCompression: "zstd",       // "none" | "gzip" | "deflate-raw" | "zstd" | "brotli"
+  dictionary: trainedDictBytes,     // embedded in prefix (0 extra GETs, CRC32-verified)
+  codecs,
+});
+
+const reader = HexPackV2Reader.fromUrl("https://cdn.example.com/region.hpk", { codecs });
+const batch = await reader.getMany(neighborCells); // coalesces shared solid blocks + caches decoded blocks
+```
+
+### `v0.8.0` Compression Comparison (`2,025`-Cell Spatial Grid, `673.4 KiB` raw JSON, 7-Cell Hilbert Neighborhoods, Node `v24`)
+
+| Archive Mode (`HPK2`) | On-Disk Size | vs `gzip` Baseline | Prefix Open GETs | 7-Cell Query GETs (`p50`) | Read Latency (`p50`) |
+|---|---:|---:|---:|---:|---:|
+| Per-entry `gzip` (`v0.7` baseline) | `398.8 KiB` | `0.0%` | `1` | `1` (`2.9 KiB`) | `0.69 ms` |
+| Per-entry `zstd-15` + shared dict | `198.4 KiB` | `-50.3%` | `1` | `1` (`1.9 KiB`) | `0.17 ms` |
+| Solid-96K `gzip` | `45.7 KiB` | `-88.6%` | `1` | `1` (`5.8 KiB`) | `0.83 ms` |
+| Solid-96K `zstd-15` | `35.5 KiB` | `-91.1%` | `1` | `1` (`4.3 KiB`) | `0.27 ms` |
+| Solid-96K `brotli-6` | `35.5 KiB` | `-91.1%` | `1` | `1` (`4.4 KiB`) | `0.27 ms` |
+| Solid-96K `brotli-11` | `29.6 KiB` | `-92.6%` | `1` | `1` (`3.5 KiB`) | `0.27 ms` |
+
+On larger dense binary spatial tiles (`15–70 KiB` raw blobs), Solid-96K `zstd-15` + `64 KiB` trained dictionary cuts archive size by `9–14%` (with `1.5–2.4 ms` p50 7-cell reads) and Solid-96K `brotli-11` cuts archive size by `18–20%` while cutting cold 7-cell neighborhood GETs from `4` to `2–3`.
 
 ---
 

@@ -2,8 +2,8 @@ export type KeyInput = bigint | string | number;
 
 export type ArchiveMode = 0 | 1;
 
-export type CompressionName = "none" | "gzip" | "deflate-raw" | "zstd";
-export type CompressionId = 0 | 1 | 2 | 3;
+export type CompressionName = "none" | "gzip" | "deflate-raw" | "zstd" | "brotli";
+export type CompressionId = 0 | 1 | 2 | 3 | 4;
 
 export type KeyKindName = "uint64" | "h3" | "s2" | "quadkey";
 
@@ -85,8 +85,8 @@ export interface PackEntryInput {
 }
 
 export interface CompressionCodec {
-  compress(data: Uint8Array): Promise<Uint8Array>;
-  decompress(data: Uint8Array, maxBytes: number): Promise<Uint8Array>;
+  compress(data: Uint8Array, dictionary?: Uint8Array): Promise<Uint8Array>;
+  decompress(data: Uint8Array, maxBytes: number, dictionary?: Uint8Array): Promise<Uint8Array>;
 }
 
 export type CompressionCodecRegistry = Readonly<Partial<Record<CompressionName, CompressionCodec>>>;

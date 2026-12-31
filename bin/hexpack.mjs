@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { resolve } from "node:path";
 import { formatKeyHex, HexPackV2Reader } from "../dist/esm/index.js";
-import { fileSource } from "../dist/esm/node.js";
+import { fileSource, nodeCodecs } from "../dist/esm/node.js";
 
 const DIFF_SAMPLE_LIMIT = 10;
 const DIFF_CONTENT_BATCH = 256;
@@ -38,7 +38,7 @@ function printUsage() {
 
 async function openFileReaderV2(filePath) {
   const source = fileSource(resolve(filePath));
-  const reader = new HexPackV2Reader(source);
+  const reader = new HexPackV2Reader(source, { codecs: nodeCodecs() });
   return { source, reader };
 }
 
@@ -74,6 +74,8 @@ async function cmdInspect(filePath, asJson) {
     if (header.hasLeafDirs) flagsList.push("HAS_LEAF_DIRS");
     if (header.hasFilter) flagsList.push("HAS_FILTER");
     if (header.hasTombstones) flagsList.push("HAS_TOMBSTONES");
+    if (header.hasSolidBlocks) flagsList.push("SOLID_BLOCKS");
+    if (header.hasDict) flagsList.push("HAS_DICT");
 
     console.log(`Archive:      ${filePath}`);
     console.log(`Format:       ${header.magic} v${header.version}`);
@@ -98,6 +100,11 @@ async function cmdInspect(filePath, asJson) {
     if (header.filterLength > 0) {
       console.log(
         `  filter      ${header.filterOffset} .. ${header.filterOffset + header.filterLength} (${formatBytes(header.filterLength)}, crc32=0x${header.filterCrc32.toString(16).padStart(8, "0")})`,
+      );
+    }
+    if (header.dictLength > 0) {
+      console.log(
+        `  dict        ${header.dictOffset} .. ${header.dictOffset + header.dictLength} (${formatBytes(header.dictLength)}, crc32=0x${header.dictCrc32.toString(16).padStart(8, "0")})`,
       );
     }
     console.log(

@@ -2,6 +2,13 @@
 
 All notable changes to `@kviria/hexpack` are documented in this file.
 
+## 0.8.0
+
+- **Hilbert Solid-Block Packing (`FLAG_SOLID_BLOCKS = 0x20`, `solidBlockTargetBytes`):** Group physically adjacent Mode-1 unique payloads (ordered along the 2D Hilbert curve when `coord` is supplied) into compressed solid-block frames (`encodeSolidBlock`, `decodeSolidBlock`) addressed directly via `(blockOffset, blockCompressedLength, itemIndex)` pointers in both `uint64` and `bytes` 1-level/2-level directories (zero prefix block table). Includes deduplication, tombstones, `openLayeredPack`, `splicePack`, `verify({ deep: true })`, and a bounded `solidBlockCache` (shared when an external `HexPackCache` is supplied) so sibling neighborhood reads incur `0` extra Range GETs.
+- **Archive-Level Shared Compression Dictionary (`FLAG_HAS_DICT = 0x40`, `dictionary`):** Store an optional raw compression dictionary in the `HPK2` prefix immediately after the Filter section (header bytes `112..123`: `dictOffset`, `dictLength`, `dictCrc32`), fetched in the initial prefix Range GET (`0` extra GETs), verified against IEEE CRC32, exposed via `reader.getDictionary()`, and passed to dictionary-aware `CompressionCodec` implementations. Backward compatible with `v0.7.0` (`!hasDict` requires bytes `112..123` to remain all-zero).
+- **First-Class `"brotli"` (`id = 4`) & Built-in Zero-Dependency Node.js Codecs (`@kviria/hexpack/node`):** Added `"brotli"` to `CompressionName`/`CompressionId`, extended `CompressionCodec.{compress,decompress}` with an optional `dictionary?: Uint8Array` argument, and exported zero-dependency `node:zlib`-backed `nodeBrotliCodec`, `nodeDeflateDictCodec`, `nodeZstdCodec` (native Node.js `>= 22.15` Zstd + dictionary support), and `nodeCodecs()` from `@kviria/hexpack/node` with strict `DecompressionLimitError` enforcement—keeping core `@kviria/hexpack` 100% Web-Standard with zero `node:*` imports.
+- **CLI & Streaming Writer Support:** `writePackV2File` / `writePackV2Handle` stream the `dict` section and solid blocks identically to `encodePackV2`; `splicePack` preserves dictionaries with `zeroRecompress: true` on per-entry bases and unpacks/repacks solid-block bases seamlessly; `hexpack inspect | verify | diff` automatically wire `nodeCodecs()` and display `SOLID_BLOCKS`, `HAS_DICT`, and `dict` section diagnostics.
+
 ## 0.7.0 (`HPK2`)
 
 - **`HPK2` Binary Format (128-byte header, 100% `HPK1` backward compatible):** Unified `HexPackV2Reader` auto-detects `HPK1` (96 B) and `HPK2` (128 B) archives while keeping the existing `HPK1` `HexPackReader` and `encodePack` APIs untouched.

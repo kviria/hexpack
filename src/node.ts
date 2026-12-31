@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { open, rm, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as zlib from "node:zlib";
 import { compressBytes, compressionNameToId } from "./compression.js";
 import {
   buildIndexedArchivePrefix,
@@ -9,7 +10,12 @@ import {
   encodePackSections,
   type EncodedPackSections,
 } from "./encoder.js";
-import { HexPackError } from "./errors.js";
+import {
+  DecompressionLimitError,
+  HexPackError,
+  InvalidPackError,
+  UnsupportedCompressionError,
+} from "./errors.js";
 import { resolveKeyKindId } from "./header.js";
 import { latLngToHilbert } from "./hilbert.js";
 import { parseKey } from "./keys.js";
@@ -28,6 +34,8 @@ import {
   type ByteRangeReadOptions,
   type ByteRangeResponse,
   type ByteSource,
+  type CompressionCodec,
+  type CompressionCodecRegistry,
   type EncodeOptions,
   type HexPackHeader,
   type PackEntryInput,
@@ -709,6 +717,7 @@ async function streamV2SectionsToHandle(
   await push(sections.headerBytes);
   await push(sections.metadataBytes);
   await push(sections.filterBytes);
+  await push(sections.dictBytes);
   await push(sections.rootDirBytes);
   await push(sections.leafDirsBytes);
   for (const blob of sections.dataBlobs) {
@@ -716,6 +725,197 @@ async function streamV2SectionsToHandle(
   }
   await flush();
   return sections.header;
+}
+
+// ---------------------------------------------------------------------------
+// Built-in Zero-Dependency Node.js Codecs (Brotli, Deflate+Dict, Zstd+Dict)
+// ---------------------------------------------------------------------------
+
+interface NativeZstdZlib {
+  readonly zstdCompressSync?: (
+    buf: Uint8Array,
+    options?: { readonly dictionary?: Uint8Array; readonly params?: Record<number, number> },
+  ) => Buffer;
+  readonly zstdDecompressSync?: (
+    buf: Uint8Array,
+    options?: { readonly dictionary?: Uint8Array; readonly maxOutputLength?: number },
+  ) => Buffer;
+  readonly constants: typeof zlib.constants & { readonly ZSTD_c_compressionLevel?: number };
+}
+
+function toUint8View(buf: Buffer): Uint8Array {
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+}
+
+function assertValidMaxBytes(maxBytes: number): void {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+    throw new HexPackError("INVALID_ARGUMENT", `maxBytes must be a non-negative safe integer, got ${maxBytes}`);
+  }
+}
+
+function isOutputLimitError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const code = (err as NodeJS.ErrnoException).code;
+  return code === "ERR_BUFFER_TOO_LARGE" || code === "ERR_OUT_OF_RANGE";
+}
+
+/**
+ * Zero-dependency Node.js Brotli `CompressionCodec` powered by built-in `node:zlib`.
+ * Enforces `maxBytes` decompression limits via `maxOutputLength`.
+ */
+export function nodeBrotliCodec(options?: {
+  /** Brotli compression quality (`0..11`). Default `6`. */
+  readonly quality?: number | undefined;
+}): CompressionCodec {
+  const quality = options?.quality ?? 6;
+  if (!Number.isInteger(quality) || quality < 0 || quality > 11) {
+    throw new HexPackError("INVALID_ARGUMENT", `Brotli quality must be an integer in [0, 11], got ${quality}`);
+  }
+  return {
+    async compress(data: Uint8Array, dictionary?: Uint8Array): Promise<Uint8Array> {
+      if (dictionary && dictionary.byteLength > 0) {
+        throw new UnsupportedCompressionError(
+          4,
+          'Node built-in "brotli" codec does not support custom raw archive dictionaries; use "zstd" or "deflate-raw" for dictionary compression',
+        );
+      }
+      const out = zlib.brotliCompressSync(data, {
+        params: { [zlib.constants.BROTLI_PARAM_QUALITY]: quality },
+      });
+      return toUint8View(out);
+    },
+    async decompress(data: Uint8Array, maxBytes: number, dictionary?: Uint8Array): Promise<Uint8Array> {
+      assertValidMaxBytes(maxBytes);
+      if (dictionary && dictionary.byteLength > 0) {
+        throw new UnsupportedCompressionError(
+          4,
+          'Node built-in "brotli" codec does not support custom raw archive dictionaries',
+        );
+      }
+      if (data.byteLength === 0) throw new InvalidPackError("Empty brotli stream");
+      try {
+        const out = zlib.brotliDecompressSync(data, { maxOutputLength: maxBytes });
+        return toUint8View(out);
+      } catch (err) {
+        if (isOutputLimitError(err)) throw new DecompressionLimitError(maxBytes);
+        throw new InvalidPackError(
+          `Failed to decompress brotli stream: ${err instanceof Error ? err.message : String(err)}`,
+          { cause: err },
+        );
+      }
+    },
+  };
+}
+
+/**
+ * Zero-dependency Node.js `deflate-raw` `CompressionCodec` with native preset dictionary support
+ * (`node:zlib` `deflateRawSync`/`inflateRawSync`), working across all Node.js `>= 20` runtimes.
+ */
+export function nodeDeflateDictCodec(options?: {
+  /** Deflate compression level (`0..9`). Default `6`. */
+  readonly level?: number | undefined;
+}): CompressionCodec {
+  const level = options?.level ?? 6;
+  if (!Number.isInteger(level) || level < 0 || level > 9) {
+    throw new HexPackError("INVALID_ARGUMENT", `Deflate level must be an integer in [0, 9], got ${level}`);
+  }
+  return {
+    async compress(data: Uint8Array, dictionary?: Uint8Array): Promise<Uint8Array> {
+      const out = zlib.deflateRawSync(data, {
+        level,
+        ...(dictionary && dictionary.byteLength > 0 ? { dictionary } : {}),
+      });
+      return toUint8View(out);
+    },
+    async decompress(data: Uint8Array, maxBytes: number, dictionary?: Uint8Array): Promise<Uint8Array> {
+      assertValidMaxBytes(maxBytes);
+      if (data.byteLength === 0) throw new InvalidPackError("Empty deflate-raw stream");
+      try {
+        const out = zlib.inflateRawSync(data, {
+          maxOutputLength: maxBytes,
+          ...(dictionary && dictionary.byteLength > 0 ? { dictionary } : {}),
+        });
+        return toUint8View(out);
+      } catch (err) {
+        if (isOutputLimitError(err)) throw new DecompressionLimitError(maxBytes);
+        throw new InvalidPackError(
+          `Failed to decompress deflate-raw stream: ${err instanceof Error ? err.message : String(err)}`,
+          { cause: err },
+        );
+      }
+    },
+  };
+}
+
+/**
+ * Zero-dependency Node.js Zstd `CompressionCodec` (with native archive dictionary support) powered
+ * by Node.js `>= 22.15` built-in `node:zlib` `zstdCompressSync` / `zstdDecompressSync`.
+ */
+export function nodeZstdCodec(options?: {
+  /** Zstd compression level (`1..22`). Default `9`. */
+  readonly level?: number | undefined;
+}): CompressionCodec {
+  const level = options?.level ?? 9;
+  if (!Number.isInteger(level) || level < 1 || level > 22) {
+    throw new HexPackError("INVALID_ARGUMENT", `Zstd level must be an integer in [1, 22], got ${level}`);
+  }
+  const nz = zlib as unknown as NativeZstdZlib;
+  if (typeof nz.zstdCompressSync !== "function" || typeof nz.zstdDecompressSync !== "function") {
+    throw new UnsupportedCompressionError(
+      3,
+      "Native node:zlib Zstd requires Node.js >= 22.15; provide a custom codec via options.codecs.zstd",
+    );
+  }
+  const compressFn = nz.zstdCompressSync;
+  const decompressFn = nz.zstdDecompressSync;
+  const levelParam = nz.constants.ZSTD_c_compressionLevel;
+
+  return {
+    async compress(data: Uint8Array, dictionary?: Uint8Array): Promise<Uint8Array> {
+      const params = levelParam !== undefined ? { [levelParam]: level } : undefined;
+      const out = compressFn(data, {
+        ...(dictionary && dictionary.byteLength > 0 ? { dictionary } : {}),
+        ...(params ? { params } : {}),
+      });
+      return toUint8View(out);
+    },
+    async decompress(data: Uint8Array, maxBytes: number, dictionary?: Uint8Array): Promise<Uint8Array> {
+      assertValidMaxBytes(maxBytes);
+      if (data.byteLength === 0) throw new InvalidPackError("Empty zstd stream");
+      try {
+        const out = decompressFn(data, {
+          maxOutputLength: maxBytes,
+          ...(dictionary && dictionary.byteLength > 0 ? { dictionary } : {}),
+        });
+        return toUint8View(out);
+      } catch (err) {
+        if (isOutputLimitError(err)) throw new DecompressionLimitError(maxBytes);
+        throw new InvalidPackError(
+          `Failed to decompress zstd stream: ${err instanceof Error ? err.message : String(err)}`,
+          { cause: err },
+        );
+      }
+    },
+  };
+}
+
+/**
+ * Convenience zero-dependency Node.js codec registry combining built-in `brotli`, dictionary-capable
+ * `deflate-raw`, and native `zstd` (including dictionary support when running on Node.js `>= 22.15`).
+ */
+export function nodeCodecs(options?: {
+  readonly brotliQuality?: number | undefined;
+  readonly zstdLevel?: number | undefined;
+  readonly deflateLevel?: number | undefined;
+}): CompressionCodecRegistry {
+  const nz = zlib as unknown as NativeZstdZlib;
+  const hasZstd =
+    typeof nz.zstdCompressSync === "function" && typeof nz.zstdDecompressSync === "function";
+  return {
+    brotli: nodeBrotliCodec({ quality: options?.brotliQuality }),
+    "deflate-raw": nodeDeflateDictCodec({ level: options?.deflateLevel }),
+    ...(hasZstd ? { zstd: nodeZstdCodec({ level: options?.zstdLevel }) } : {}),
+  };
 }
 
 /**
