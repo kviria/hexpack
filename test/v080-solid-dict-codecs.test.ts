@@ -15,6 +15,7 @@ import {
   encodePackV2Sections,
   encodeSolidBlock,
   FLAG_HAS_DICT,
+  FLAG_SOLID_BLOCK_CRC32,
   FLAG_SOLID_BLOCKS,
   HEADER_V2_BYTES,
   HexPackCache,
@@ -889,5 +890,136 @@ describe("v0.8.0: Security & Corruption Fuzzing (Solid Blocks + Dictionary)", ()
         expect(err).toBeInstanceOf(HexPackError);
       }
     }
+  });
+});
+
+describe("v0.8.1: Solid-Block CRC32 (FLAG_SOLID_BLOCK_CRC32) & HexPackV2Reader range API parity", () => {
+  it("verifies per-solid-block CRC32 on read and verify({ deep: true }) and rejects 1-bit payload corruption", async () => {
+    const codecs = { brotli: nodeBrotliCodec({ quality: 4 }) };
+    const entries = Array.from({ length: 60 }, (_, i) => ({
+      key: 0x892830820000000n + BigInt(i),
+      value: makeStructuredPayload(i),
+      coord: [37.75 + (i % 10) * 0.001, -122.45 + Math.floor(i / 10) * 0.001] as const,
+    }));
+
+    // Opt-in flag must require solidBlockTargetBytes
+    await expect(
+      encodePackV2(entries, { wholePackMaxBytes: 0, solidBlockChecksums: true }),
+    ).rejects.toThrow(HexPackError);
+
+    // Without solidBlockChecksums: v0.8.0 backward compatibility preserved
+    const legacyBuf = await encodePackV2(entries, {
+      wholePackMaxBytes: 0,
+      solidBlockTargetBytes: 2048,
+      payloadCompression: "brotli",
+      codecs,
+    });
+    const legacyHeader = decodeHeaderV2(legacyBuf);
+    expect(legacyHeader.hasSolidBlocks).toBe(true);
+    expect(legacyHeader.hasSolidBlockChecksums).toBe(false);
+    expect(legacyHeader.flags & FLAG_SOLID_BLOCK_CRC32).toBe(0);
+
+    // With solidBlockChecksums: FLAG_SOLID_BLOCK_CRC32 set and all reads + verify pass
+    const crcBuf = await encodePackV2(entries, {
+      wholePackMaxBytes: 0,
+      solidBlockTargetBytes: 2048,
+      solidBlockChecksums: true,
+      payloadCompression: "none",
+    });
+    const crcHeader = decodeHeaderV2(crcBuf);
+    expect(crcHeader.hasSolidBlocks).toBe(true);
+    expect(crcHeader.hasSolidBlockChecksums).toBe(true);
+    expect(crcHeader.flags & FLAG_SOLID_BLOCK_CRC32).toBe(FLAG_SOLID_BLOCK_CRC32);
+    expect(crcBuf.byteLength).toBeGreaterThan(legacyBuf.byteLength);
+
+    const rdr = HexPackV2Reader.fromBuffer(crcBuf);
+    const verifyOk = await rdr.verify({ deep: true });
+    expect(verifyOk.valid).toBe(true);
+    const got = await rdr.get(0x892830820000005n);
+    expect(got.value).toEqual(makeStructuredPayload(5));
+
+    // Flip 1 bit inside the first on-disk solid block payload (dataOffset + 12)
+    // Even with payloadCompression="none", CRC32 catches the bit flip immediately!
+    const corrupted = crcBuf.slice();
+    corrupted[crcHeader.dataOffset + 12] = (corrupted[crcHeader.dataOffset + 12] ?? 0) ^ 0x01;
+    const badRdr = HexPackV2Reader.fromBuffer(corrupted);
+    await expect(badRdr.get(0x892830820000000n)).rejects.toThrow(InvalidPackError);
+    await expect(badRdr.verify({ deep: true })).rejects.toThrow(InvalidPackError);
+
+    // Header invariant: setting SOLID_BLOCK_CRC32 without SOLID_BLOCKS must be rejected
+    const badHeaderBytes = crcBuf.slice(0, HEADER_V2_BYTES);
+    badHeaderBytes[6] = (badHeaderBytes[6]! & ~FLAG_SOLID_BLOCKS) | FLAG_SOLID_BLOCK_CRC32;
+    new DataView(badHeaderBytes.buffer).setUint32(
+      HEADER_V2_BYTES - 4,
+      crc32(badHeaderBytes, 0, HEADER_V2_BYTES - 4),
+      true,
+    );
+    expect(() => decodeHeaderV2(badHeaderBytes)).toThrow(InvalidPackError);
+  });
+
+  it("supports keysInRange() and getRange() on HexPackV2Reader across Mode 0, Mode 1 2-level, tombstones, and solid blocks", async () => {
+    const entries = Array.from({ length: 120 }, (_, i) => {
+      const key = 1000n + BigInt(i * 2);
+      if (i % 10 === 0) return { key, tombstone: true as const };
+      return {
+        key,
+        value: enc.encode(`val-${i}`),
+        coord: [37.7 + i * 0.0005, -122.4 + i * 0.0005] as const,
+      };
+    });
+
+    // Mode 0 (WHOLE)
+    const wholeBuf = await encodePackV2(entries.slice(0, 30), { wholePackMaxBytes: 1024 * 1024 });
+    const wholeRdr = HexPackV2Reader.fromBuffer(wholeBuf);
+    const wholeKeys: bigint[] = [];
+    for await (const k of wholeRdr.keysInRange(1000n, 1020n, { includeMin: false, includeMax: true })) {
+      wholeKeys.push(k);
+    }
+    // 1000 is tombstone and excluded; 1002..1018 live, 1020 is tombstone (i=10)
+    expect(wholeKeys).toEqual([1002n, 1004n, 1006n, 1008n, 1010n, 1012n, 1014n, 1016n, 1018n]);
+    const wholeRange = await wholeRdr.getRange(1000n, 1020n, { includeMin: false, limit: 3 });
+    expect(wholeRange.entries.map((e) => [e.key, dec.decode(e.value)])).toEqual([
+      [1002n, "val-1"],
+      [1004n, "val-2"],
+      [1006n, "val-3"],
+    ]);
+
+    // Mode 1 2-level + solid blocks + solidBlockChecksums
+    const indexedBuf = await encodePackV2(entries, {
+      wholePackMaxBytes: 0,
+      rootDirBudgetBytes: 128,
+      leafTargetEntries: 16,
+      solidBlockTargetBytes: 512,
+      solidBlockChecksums: true,
+    });
+    const idxRdr = HexPackV2Reader.fromBuffer(indexedBuf);
+    const idxKeys: bigint[] = [];
+    for await (const k of idxRdr.keysInRange(1018n, 1042n, { includeMax: false })) {
+      idxKeys.push(k);
+    }
+    // 1020 (i=10) and 1040 (i=20) are tombstones; 1042 excluded by includeMax: false
+    expect(idxKeys).toEqual([1018n, 1022n, 1024n, 1026n, 1028n, 1030n, 1032n, 1034n, 1036n, 1038n]);
+
+    const idxRange = await idxRdr.getRange(1018n, 1042n, { includeMax: false, limit: 4 });
+    expect(idxRange.entries.map((e) => [e.key, dec.decode(e.value)])).toEqual([
+      [1018n, "val-9"],
+      [1022n, "val-11"],
+      [1024n, "val-12"],
+      [1026n, "val-13"],
+    ]);
+
+    // Empty / inverted range
+    const empty = await idxRdr.getRange(1050n, 1040n);
+    expect(empty.entries).toEqual([]);
+
+    // Rejects keyMode='bytes'
+    const bytesBuf = await encodePackV2([{ key: "a", value: enc.encode("1") }], { keyMode: "bytes" });
+    const bytesRdr = HexPackV2Reader.fromBuffer(bytesBuf);
+    await expect(bytesRdr.getRange(0n, 10n)).rejects.toThrow(HexPackError);
+    await expect(async () => {
+      for await (const _ of bytesRdr.keysInRange(0n, 10n)) {
+        // unreachable
+      }
+    }).rejects.toThrow(HexPackError);
   });
 });

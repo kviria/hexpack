@@ -219,7 +219,7 @@ Layout order: `Header (128 B)` -> `Metadata (opt.)` -> `Filter (opt., raw)` -> `
 | `0` | `4` | `bytes` | `magic` | ASCII `"HPK2"` (`0x48 0x50 0x4B 0x32`) |
 | `4` | `1` | `uint8` | `version` | MUST be `2` |
 | `5` | `1` | `uint8` | `mode` | `0 = WHOLE`, `1 = INDEXED` |
-| `6` | `1` | `uint8` | `flags` | `0x01 CLUSTERED`, `0x02 DEDUPLICATED`, `0x04 HAS_LEAF_DIRS`, `0x08 HAS_FILTER`, `0x10 HAS_TOMBSTONES`, `0x20 SOLID_BLOCKS`, `0x40 HAS_DICT` |
+| `6` | `1` | `uint8` | `flags` | `0x01 CLUSTERED`, `0x02 DEDUPLICATED`, `0x04 HAS_LEAF_DIRS`, `0x08 HAS_FILTER`, `0x10 HAS_TOMBSTONES`, `0x20 SOLID_BLOCKS`, `0x40 HAS_DICT`, `0x80 SOLID_BLOCK_CRC32` |
 | `7` | `1` | `uint8` | `internalCompression` | Codec for Metadata, Directories, Mode-0 Whole Body |
 | `8` | `1` | `uint8` | `payloadCompression` | Codec for Mode-1 payloads / solid blocks (`0` in Mode 0) |
 | `9` | `1` | `uint8` | `keyMode` | `0 = uint64`, `1 = bytes` |
@@ -247,8 +247,9 @@ Layout order: `Header (128 B)` -> `Metadata (opt.)` -> `Filter (opt., raw)` -> `
 | `120` | `4` | `uint32` | `dictCrc32` | IEEE CRC32 of raw Dictionary bytes (`0` if `HAS_DICT` unset) |
 | `124` | `4` | `uint32` | `headerCrc32` | IEEE CRC32 of bytes `[0, 124)` |
 
-Header invariants for `SOLID_BLOCKS` and `HAS_DICT`:
-- Neither `SOLID_BLOCKS` nor `HAS_DICT` may be set in Mode 0 (`WHOLE`).
+Header invariants for `SOLID_BLOCKS`, `SOLID_BLOCK_CRC32`, and `HAS_DICT`:
+- Neither `SOLID_BLOCKS`, `SOLID_BLOCK_CRC32`, nor `HAS_DICT` may be set in Mode 0 (`WHOLE`).
+- `SOLID_BLOCK_CRC32` (`0x80`) MUST NOT be set unless `SOLID_BLOCKS` (`0x20`) is also set.
 - When `HAS_DICT` is unset, `dictOffset`, `dictLength`, and `dictCrc32` (bytes `112..123`) MUST all be `0`.
 - When `HAS_DICT` is set, `dictLength` MUST be `> 0`, `payloadCompression` MUST be `!= 0`, and `[dictOffset, dictOffset + dictLength)` MUST be verified against `dictCrc32`.
 
@@ -308,6 +309,8 @@ After decompressing `[dataOffset + entry.offset, dataOffset + entry.offset + ent
 3. `itemPayloads`: concatenation of `itemCount` raw item slices.
 
 Readers MUST verify that `sum(itemLengths)` equals the exact remaining bytes (no truncation or trailing bytes) and that `entry.itemIndex < itemCount`. Readers SHOULD deduplicate solid-block fetches across multi-key batches and cache decoded solid blocks in a bounded LRU cache so subsequent neighborhood lookups hit RAM with zero additional Range GETs.
+
+When `FLAG_SOLID_BLOCK_CRC32` (`0x80`) is also set, each on-disk solid block blob is suffixed with a 4-byte little-endian IEEE CRC32 trailer computed over the preceding on-disk compressed solid block bytes (`[compressedBlock][crc32le: 4B]`). Readers MUST verify the trailer CRC32 before decompressing the solid block and reject any mismatch or `< 4`-byte blob as corrupted.
 
 ### 14.2 Shared Compression Dictionary (`HAS_DICT`)
 When `FLAG_HAS_DICT` (`0x40`) is set, raw dictionary bytes at `[dictOffset, dictOffset + dictLength)` are stored uncompressed immediately after the Filter section (before Root Directory) so a single initial prefix Range GET retrieves Header, Metadata, Filter, Dictionary, and Root Directory together (`0` extra GETs).

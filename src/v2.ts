@@ -55,10 +55,13 @@ import {
   type DirectoryEntry,
   type EtagValidationMode,
   type FetchSourceOptions,
+  type GetRangeResult,
   type HexPackHeader,
   type HexPackReaderOptions,
   type KeyInput,
   type KeyKindName,
+  type KeyRangeOptions,
+  type KeyValueEntry,
   type R2BucketLike,
   type R2SourceOptions,
   type RangePlanOptions,
@@ -87,6 +90,7 @@ export const FLAG_HAS_FILTER = 0x08;
 export const FLAG_HAS_TOMBSTONES = 0x10;
 export const FLAG_SOLID_BLOCKS = 0x20;
 export const FLAG_HAS_DICT = 0x40;
+export const FLAG_SOLID_BLOCK_CRC32 = 0x80;
 export const KNOWN_V2_FLAGS_MASK =
   FLAG_CLUSTERED |
   FLAG_DEDUPLICATED |
@@ -94,7 +98,8 @@ export const KNOWN_V2_FLAGS_MASK =
   FLAG_HAS_FILTER |
   FLAG_HAS_TOMBSTONES |
   FLAG_SOLID_BLOCKS |
-  FLAG_HAS_DICT;
+  FLAG_HAS_DICT |
+  FLAG_SOLID_BLOCK_CRC32;
 
 export type KeyKindV2Name = KeyKindName | "utf8" | "bytes" | "ivf_cluster";
 
@@ -103,6 +108,58 @@ const MAGIC_V2_1 = 0x50; // 'P'
 const MAGIC_V2_2 = 0x4b; // 'K'
 const MAGIC_V2_3 = 0x32; // '2'
 const MAGIC_V1_3 = 0x31; // '1'
+
+function appendSolidBlockCrc32(bytes: Uint8Array): Uint8Array {
+  const out = new Uint8Array(bytes.byteLength + 4);
+  out.set(bytes, 0);
+  new DataView(out.buffer).setUint32(bytes.byteLength, crc32(bytes), true);
+  return out;
+}
+
+function verifySolidBlockCrc32(raw: Uint8Array, hasCrc32: boolean): Uint8Array {
+  if (!hasCrc32) return raw;
+  if (raw.byteLength < 4) {
+    throw new InvalidPackError(
+      `HPK2 solid block truncated (expected >= 4-byte CRC32 trailer, got ${raw.byteLength} bytes)`,
+    );
+  }
+  const payloadLen = raw.byteLength - 4;
+  const storedCrc = new DataView(raw.buffer, raw.byteOffset + payloadLen, 4).getUint32(0, true);
+  const computedCrc = crc32(raw, 0, payloadLen);
+  if (computedCrc !== storedCrc) {
+    throw new InvalidPackError(
+      `HPK2 solid block CRC32 mismatch (expected 0x${storedCrc.toString(16)}, got 0x${computedCrc.toString(16)})`,
+    );
+  }
+  return raw.subarray(0, payloadLen);
+}
+
+function normalizeKeyRangeBoundsV2(
+  minKeyInput: KeyInput,
+  maxKeyInput: KeyInput,
+  options?: KeyRangeOptions,
+): { readonly lo: bigint; readonly hi: bigint; readonly limit: number } | null {
+  const minRaw = parseKey(minKeyInput);
+  const maxRaw = parseKey(maxKeyInput);
+  const limit = options?.limit ?? Number.POSITIVE_INFINITY;
+  if (
+    limit !== Number.POSITIVE_INFINITY &&
+    (!Number.isSafeInteger(limit) || limit < 0)
+  ) {
+    throw new HexPackError(
+      "INVALID_ARGUMENT",
+      `limit must be a non-negative safe integer or Infinity, got ${limit}`,
+    );
+  }
+  const includeMin = options?.includeMin ?? true;
+  const includeMax = options?.includeMax ?? true;
+  if (!includeMin && minRaw === MAX_UINT64) return null;
+  if (!includeMax && maxRaw === 0n) return null;
+  const lo = includeMin ? minRaw : minRaw + 1n;
+  const hi = includeMax ? maxRaw : maxRaw - 1n;
+  if (lo > hi || limit === 0) return null;
+  return { lo, hi, limit };
+}
 
 export function resolveKeyKindV2Id(kind: KeyKindV2Name | number | undefined, keyMode: KeyModeId): number {
   if (kind === undefined) return keyMode === KEY_MODE_BYTES ? 4 : 0;
@@ -157,6 +214,7 @@ export interface HexPackV2Header {
   readonly hasFilter: boolean;
   readonly hasTombstones: boolean;
   readonly hasSolidBlocks: boolean;
+  readonly hasSolidBlockChecksums: boolean;
   readonly hasDict: boolean;
   readonly internalCompression: CompressionName;
   readonly internalCompressionId: CompressionId;
@@ -366,6 +424,7 @@ export function decodeHeaderV2(bytes: Uint8Array): HexPackV2Header {
   const hasFilter = (flags & FLAG_HAS_FILTER) !== 0;
   const hasTombstones = (flags & FLAG_HAS_TOMBSTONES) !== 0;
   const hasSolidBlocks = (flags & FLAG_SOLID_BLOCKS) !== 0;
+  const hasSolidBlockChecksums = (flags & FLAG_SOLID_BLOCK_CRC32) !== 0;
   const hasDict = (flags & FLAG_HAS_DICT) !== 0;
 
   if (tombstoneCount > entryCount) {
@@ -406,6 +465,10 @@ export function decodeHeaderV2(bytes: Uint8Array): HexPackV2Header {
     throw new InvalidPackError("Header sets HAS_DICT with payloadCompression='none'");
   }
 
+  if (hasSolidBlockChecksums && !hasSolidBlocks) {
+    throw new InvalidPackError("Header sets SOLID_BLOCK_CRC32 without SOLID_BLOCKS");
+  }
+
   if (mode === MODE_WHOLE) {
     if (
       leafDirsOffset !== 0 ||
@@ -415,6 +478,7 @@ export function decodeHeaderV2(bytes: Uint8Array): HexPackV2Header {
       payloadCompressionId !== 0 ||
       hasLeafDirs ||
       hasSolidBlocks ||
+      hasSolidBlockChecksums ||
       hasDict
     ) {
       throw new InvalidPackError("HPK2 Mode 0 header contains non-zero Mode 1 fields");
@@ -493,6 +557,7 @@ export function decodeHeaderV2(bytes: Uint8Array): HexPackV2Header {
     hasFilter,
     hasTombstones,
     hasSolidBlocks,
+    hasSolidBlockChecksums,
     hasDict,
     internalCompression,
     internalCompressionId,
@@ -541,6 +606,7 @@ export function liftV1Header(h: HexPackHeader): HexPackV2Header {
     hasFilter: false,
     hasTombstones: false,
     hasSolidBlocks: false,
+    hasSolidBlockChecksums: false,
     hasDict: false,
     internalCompression: h.internalCompression,
     internalCompressionId: h.internalCompressionId,
@@ -1097,6 +1163,13 @@ export interface EncodeV2Options {
    */
   readonly solidBlockTargetBytes?: number | undefined;
   /**
+   * Append a trailing 4-byte little-endian IEEE CRC32 checksum to each on-disk Mode-1 solid block
+   * (`FLAG_SOLID_BLOCK_CRC32`) and verify it before decompression on read and `verify({ deep: true })`.
+   * Opt-in (default `false`) for full backward compatibility with `v0.8.0` readers.
+   * Requires `solidBlockTargetBytes`.
+   */
+  readonly solidBlockChecksums?: boolean | undefined;
+  /**
    * Optional raw archive-level shared compression dictionary embedded in the `HPK2` prefix `dict`
    * section (`FLAG_HAS_DICT`) and passed to `payloadCompression` codecs (e.g. trained `zstd` or
    * `deflate-raw` dictionary). Requires `payloadCompression !== "none"`.
@@ -1230,6 +1303,10 @@ export async function encodePackV2Sections(
         `solidBlockTargetBytes must be a positive safe integer, got ${solidBlockTargetBytes}`,
       );
     }
+  }
+  const solidBlockChecksums = Boolean(options?.solidBlockChecksums);
+  if (solidBlockChecksums && solidBlockTargetBytes === undefined) {
+    throw new HexPackError("INVALID_ARGUMENT", "solidBlockChecksums requires solidBlockTargetBytes");
   }
   const rawDictionary = options?.dictionary;
   if (rawDictionary !== undefined && !(rawDictionary instanceof Uint8Array)) {
@@ -1472,6 +1549,7 @@ export async function encodePackV2Sections(
   const dictCrc32 = hasDict ? crc32(dictBytes) : 0;
   const activeDict = hasDict ? dictBytes : undefined;
   const actuallySolidBlocks = solidBlockTargetBytes !== undefined && uniquePayloadCount > 0;
+  const actuallySolidBlockChecksums = actuallySolidBlocks && solidBlockChecksums;
 
   // Order unique blobs physically by Hilbert code (when coords present) or key order.
   const physicalOrder = Array.from({ length: uniquePayloadCount }, (_, i) => i);
@@ -1513,7 +1591,8 @@ export async function encodePackV2Sections(
           const bIdx = start + idx;
           const group = blockPlans[bIdx]!;
           const rawBlock = encodeSolidBlock(group.map((u) => uniqueValues[u]!));
-          compressedBlobs[bIdx] = await compressBytes(rawBlock, payloadCompression, codecs, activeDict);
+          const comp = await compressBytes(rawBlock, payloadCompression, codecs, activeDict);
+          compressedBlobs[bIdx] = actuallySolidBlockChecksums ? appendSolidBlockCrc32(comp) : comp;
         }),
       );
     }
@@ -1705,6 +1784,7 @@ export async function encodePackV2Sections(
   if (hasFilter) flags |= FLAG_HAS_FILTER;
   if (hasTombstones) flags |= FLAG_HAS_TOMBSTONES;
   if (actuallySolidBlocks) flags |= FLAG_SOLID_BLOCKS;
+  if (actuallySolidBlockChecksums) flags |= FLAG_SOLID_BLOCK_CRC32;
   if (hasDict) flags |= FLAG_HAS_DICT;
 
   const rootDirOffset =
@@ -2650,8 +2730,9 @@ export class HexPackV2Reader {
             const info = uniqueBlocks.get(bk)!;
             const raw = rawMap.get(bk)!;
             meter.usefulBytes += raw.byteLength;
+            const checkedRaw = verifySolidBlockCrc32(raw, opened.header.hasSolidBlockChecksums);
             const decomp = await decompressBytes(
-              raw,
+              checkedRaw,
               opened.header.payloadCompression,
               this.maxDecompressedBytes,
               this.codecs,
@@ -3284,6 +3365,97 @@ export class HexPackV2Reader {
     });
   }
 
+  /**
+   * Stream live `uint64` keys lying within `[minKey, maxKey]` in strictly ascending order
+   * (excluding tombstones, zero payload fetches). API parity with `HexPackReader.keysInRange()`.
+   */
+  async *keysInRange(
+    minKeyInput: KeyInput,
+    maxKeyInput: KeyInput,
+    options?: KeyRangeOptions,
+  ): AsyncGenerator<bigint, void, undefined> {
+    const bounds = normalizeKeyRangeBoundsV2(minKeyInput, maxKeyInput, options);
+    const signal = options?.signal;
+    const meter: CallMeter = { httpRequests: 0, bytesFetched: 0, usefulBytes: 0, cacheHits: 0, spansRequested: 0 };
+    const opened = await this.open(meter, signal);
+    if (opened.header.keyModeId !== KEY_MODE_UINT64) {
+      throw new HexPackError("INVALID_ARGUMENT", "keysInRange requires keyMode='uint64'");
+    }
+    if (bounds === null) return;
+    const { lo, hi, limit } = bounds;
+    let yielded = 0;
+
+    if (opened.header.mode === MODE_WHOLE) {
+      for (const [k, hit] of opened.u64WholeMap!) {
+        if (signal?.aborted) {
+          throw signal.reason instanceof Error ? signal.reason : new Error("The operation was aborted");
+        }
+        if (k < lo) continue;
+        if (k > hi) break;
+        if (hit.tombstone) continue;
+        yield k;
+        yielded += 1;
+        if (yielded >= limit) return;
+      }
+      return;
+    }
+
+    const rootHits = findDirectoryRange(opened.u64RootDir!, lo, hi) as U64V2DirectoryEntry[];
+    for (const rh of rootHits) {
+      if (yielded >= limit) return;
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error ? signal.reason : new Error("The operation was aborted");
+      }
+      const entries =
+        rh.runLength === 0
+          ? (findDirectoryRange(await this.loadU64Leaf(opened, rh, meter, signal), lo, hi) as U64V2DirectoryEntry[])
+          : [rh];
+      for (const e of entries) {
+        if (e.tombstone) continue;
+        const runEnd = e.key + BigInt(e.runLength) - 1n;
+        const startK = e.key < lo ? lo : e.key;
+        const endK = runEnd > hi ? hi : runEnd;
+        for (let k = startK; k <= endK; k += 1n) {
+          yield k;
+          yielded += 1;
+          if (yielded >= limit) return;
+          if (k === MAX_UINT64) break;
+        }
+      }
+    }
+  }
+
+  /**
+   * Read all live `uint64` entries within `[minKey, maxKey]` in strictly ascending key order
+   * (excluding tombstones). API parity with `HexPackReader.getRange()`.
+   */
+  async getRange(
+    minKeyInput: KeyInput,
+    maxKeyInput: KeyInput,
+    options?: KeyRangeOptions,
+  ): Promise<GetRangeResult> {
+    const startMs = nowMs();
+    const bounds = normalizeKeyRangeBoundsV2(minKeyInput, maxKeyInput, options);
+    if (bounds === null) {
+      const meter: CallMeter = { httpRequests: 0, bytesFetched: 0, usefulBytes: 0, cacheHits: 0, spansRequested: 0 };
+      const opened = await this.open(meter, options?.signal);
+      if (opened.header.keyModeId !== KEY_MODE_UINT64) {
+        throw new HexPackError("INVALID_ARGUMENT", "getRange requires keyMode='uint64'");
+      }
+      return { entries: [], stats: finalizeStats(opened.header.mode, meter, startMs) };
+    }
+    const res = await this.getRangeU64WithTombstones(bounds.lo, bounds.hi, {
+      ...options,
+      limit: bounds.limit,
+      includeTombstones: false,
+    });
+    const entries: KeyValueEntry[] = res.entries.map((e) => ({
+      key: e.key,
+      value: e.value!,
+    }));
+    return { entries, stats: res.stats };
+  }
+
   /** Ordered range scan for `uint64` archives (including optional tombstones for layered merge). */
   async getRangeU64WithTombstones(
     minKeyInput: KeyInput,
@@ -3399,7 +3571,8 @@ export class HexPackV2Reader {
       let items = decodedSolidBlocks.get(bk);
       if (!items) {
         const raw = await readRawSpan(absOffset, length);
-        const decomp = await decompressRawPayload(raw);
+        const checkedRaw = verifySolidBlockCrc32(raw, opened.header.hasSolidBlockChecksums);
+        const decomp = await decompressRawPayload(checkedRaw);
         items = decodeSolidBlock(decomp);
         decodedSolidBlocks.set(bk, items);
       }
@@ -3571,8 +3744,11 @@ export class HexPackV2Reader {
         );
         for (const { span, maxItemIndex } of seenBlobs.values()) {
           const raw = rawMap.get(`${span.offset}:${span.length}`)!;
+          const checkedRaw = opened.header.hasSolidBlocks
+            ? verifySolidBlockCrc32(raw, opened.header.hasSolidBlockChecksums)
+            : raw;
           const decomp = await decompressBytes(
-            raw,
+            checkedRaw,
             opened.header.payloadCompression,
             this.maxDecompressedBytes,
             this.codecs,
@@ -3637,8 +3813,11 @@ export class HexPackV2Reader {
         );
         for (const { span, maxItemIndex } of seenBlobs.values()) {
           const raw = rawMap.get(`${span.offset}:${span.length}`)!;
+          const checkedRaw = opened.header.hasSolidBlocks
+            ? verifySolidBlockCrc32(raw, opened.header.hasSolidBlockChecksums)
+            : raw;
           const decomp = await decompressBytes(
-            raw,
+            checkedRaw,
             opened.header.payloadCompression,
             this.maxDecompressedBytes,
             this.codecs,
