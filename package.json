@@ -1,6 +1,6 @@
 {
   "name": "@kviria/hexpack",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Zero-dependency single-file binary archive (HPK1 & HPK2) and HTTP Range / R2 storage engine with Hilbert solid-block packing, shared compression dictionaries, Brotli/Zstd codecs, Binary Fuse8 filters, prefix-compressed string keys, layered deltas, zero-recompress splicing, and serverless IVF vector search in TypeScript",
   "license": "MIT",
   "type": "module",

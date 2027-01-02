@@ -76,6 +76,7 @@ async function cmdInspect(filePath, asJson) {
     if (header.hasTombstones) flagsList.push("HAS_TOMBSTONES");
     if (header.hasSolidBlocks) flagsList.push("SOLID_BLOCKS");
     if (header.hasDict) flagsList.push("HAS_DICT");
+    if (header.hasSolidBlockChecksums) flagsList.push("SOLID_BLOCK_CRC32");
 
     console.log(`Archive:      ${filePath}`);
     console.log(`Format:       ${header.magic} v${header.version}`);

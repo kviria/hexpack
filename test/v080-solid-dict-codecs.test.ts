@@ -1016,10 +1016,6 @@ describe("v0.8.1: Solid-Block CRC32 (FLAG_SOLID_BLOCK_CRC32) & HexPackV2Reader r
     const bytesBuf = await encodePackV2([{ key: "a", value: enc.encode("1") }], { keyMode: "bytes" });
     const bytesRdr = HexPackV2Reader.fromBuffer(bytesBuf);
     await expect(bytesRdr.getRange(0n, 10n)).rejects.toThrow(HexPackError);
-    await expect(async () => {
-      for await (const _ of bytesRdr.keysInRange(0n, 10n)) {
-        // unreachable
-      }
-    }).rejects.toThrow(HexPackError);
+    await expect(bytesRdr.keysInRange(0n, 10n).next()).rejects.toThrow(HexPackError);
   });
 });

@@ -2,6 +2,11 @@
 
 All notable changes to `@kviria/hexpack` are documented in this file.
 
+## 0.8.1
+
+- **Opt-In Solid-Block Integrity Checksums (`FLAG_SOLID_BLOCK_CRC32 = 0x80`, `solidBlockChecksums`):** Append a 4-byte little-endian IEEE CRC32 trailer to each compressed on-disk solid block and verify it before decompression across point reads, batch reads, `splicePack` dumps, and `verify({ deep: true })`. Fully backward compatible with `v0.8.0` archives (`!hasSolidBlockChecksums` reads untouched); displayed as `SOLID_BLOCK_CRC32` in `hexpack inspect`.
+- **`HexPackV2Reader` Range API Parity (`keysInRange`, `getRange`):** Exposed `keysInRange()` and `getRange()` on `HexPackV2Reader` (with `includeMin`, `includeMax`, `limit`, and automatic tombstone exclusion) for full ordered-range API parity with `HexPackReader`.
+
 ## 0.8.0
 
 - **Hilbert Solid-Block Packing (`FLAG_SOLID_BLOCKS = 0x20`, `solidBlockTargetBytes`):** Group physically adjacent Mode-1 unique payloads (ordered along the 2D Hilbert curve when `coord` is supplied) into compressed solid-block frames (`encodeSolidBlock`, `decodeSolidBlock`) addressed directly via `(blockOffset, blockCompressedLength, itemIndex)` pointers in both `uint64` and `bytes` 1-level/2-level directories (zero prefix block table). Includes deduplication, tombstones, `openLayeredPack`, `splicePack`, `verify({ deep: true })`, and a bounded `solidBlockCache` (shared when an external `HexPackCache` is supplied) so sibling neighborhood reads incur `0` extra Range GETs.
